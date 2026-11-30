@@ -1,0 +1,6 @@
+# Libraries of SnapKam's Python helpers, installed into the bundled Python by
+# windows/fetch-python.sh. Pinned as tools/setup-face-landmarks and
+# tools/setup-segmentation pin them on Linux; all have Windows wheels for 3.12.
+ai-edge-litert==2.4.1
+onnxruntime==1.32.0
+numpy==2.5.5

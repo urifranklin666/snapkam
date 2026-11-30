@@ -1,0 +1,22 @@
+#pragma once
+
+#include "facemesh.h"
+#include <QQuaternion>
+#include <optional>
+
+struct HeadPose {
+    QPointF center;
+    double focal;
+    QQuaternion rotation;
+    QVector3D translation; // Camera coordinates. The camera looks down the negative Z axis.
+
+    QVector3D project(const QVector3D &point) const;
+    QVector3D viewDirection(float x, float y) const;
+};
+
+std::optional<HeadPose> estimateHeadPose(const FacePoints &face, QSize frame);
+// The same pose with the rotation given (from a Candide fit, say): only the
+// head's place is solved for. Four landmarks say little about how far a head
+// is tipped, since the height of a nose and a mouth differ from person to
+// person; a rotation from many landmarks is steadier.
+std::optional<HeadPose> headPoseWithRotation(const FacePoints &face, QSize frame, const QQuaternion &rotation);

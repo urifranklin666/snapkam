@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+native_dir=$(cd "$(dirname "$0")/.." && pwd)
+(
+    cd "$native_dir"
+    mkdir -p build
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/colorlut_test.cpp tests/warp_reference.cpp src/colorlut.cpp src/lensarchive.cpp src/lensframe.cpp src/facemesh.cpp src/headmesh.cpp src/headpose.cpp src/winglighting.cpp src/facewarp.cpp src/headmeshload.cpp src/eyemesh.cpp src/scenerecords.cpp src/retouch.cpp \
+        $(pkg-config --cflags --libs Qt6Concurrent Qt6Gui libarchive libzstd) -o build/colorlut-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/facemesh_test.cpp src/facemesh.cpp src/facewarp.cpp \
+        $(pkg-config --cflags --libs Qt6Concurrent Qt6Gui) -o build/facemesh-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/retouch_test.cpp src/retouch.cpp \
+        $(pkg-config --cflags --libs Qt6Concurrent Qt6Gui) -o build/retouch-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lenslink_test.cpp src/lenslink.cpp \
+        $(pkg-config --cflags --libs Qt6Network) -o build/lenslink-test
+    c++ -std=c++17 -Wall -Wextra -Isrc tests/shaderpreprocessor_test.cpp src/shaderpreprocessor.cpp src/lensshader.cpp \
+        -o build/shaderpreprocessor-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/renderplan_test.cpp src/lensrenderplan.cpp \
+        $(pkg-config --cflags --libs Qt6Core) -o build/renderplan-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lensscript_test.cpp src/lensscript.cpp \
+        $(pkg-config --cflags --libs Qt6Gui duktape) -o build/lensscript-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/segmenter_test.cpp src/segmenter.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -pthread -o build/segmenter-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/facetrack_test.cpp \
+        $(pkg-config --cflags --libs Qt6Core) -o build/facetrack-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/pipehelper_test.cpp src/pipehelper.cpp \
+        $(pkg-config --cflags --libs Qt6Core) -o build/pipehelper-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/platformpaths_test.cpp src/platformpaths.cpp \
+        $(pkg-config --cflags --libs Qt6Core) -o build/platformpaths-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/resourcefetch_test.cpp src/resourcefetch.cpp \
+        $(pkg-config --cflags --libs Qt6Core) -o build/resourcefetch-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/candide_test.cpp src/candide.cpp src/candidefit.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/candide-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lensmesh_test.cpp src/lensmesh.cpp src/scenerecords.cpp \
+        $(pkg-config --cflags --libs Qt6Gui egl) -o build/lensmesh-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/facestretch_test.cpp \
+        $(pkg-config --cflags --libs Qt6Core) -o build/facestretch-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/facemeshfit_test.cpp src/facemeshfit.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/facemeshfit-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/faceevents_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/faceevents-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/faceinset_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/faceinset-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lenshair_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/lenshair-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/hairhide_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/hairhide-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lookat_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/lookat-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/densefacemesh_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/densefacemesh-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/effectstage_test.cpp src/effectstage.cpp src/gpucontext.cpp src/segmenter.cpp \
+        $(pkg-config --cflags --libs Qt6Gui egl glesv2) -o build/effectstage-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/irismesh_test.cpp src/facemeshfit.cpp \
+        $(pkg-config --cflags --libs Qt6Gui egl) -o build/irismesh-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lensrig_test.cpp src/lensrig.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/lensrig-test
+)
+"$native_dir/build/colorlut-test" "$@"
+"$native_dir/build/retouch-test"
+"$native_dir/build/facemesh-test"
+"$native_dir/build/lenslink-test"
+"$native_dir/build/shaderpreprocessor-test"
+"$native_dir/build/renderplan-test"
+"$native_dir/build/lensscript-test"
+"$native_dir/build/segmenter-test"
+"$native_dir/build/facetrack-test"
+"$native_dir/build/pipehelper-test"
+"$native_dir/build/platformpaths-test"
+"$native_dir/build/resourcefetch-test"
+"$native_dir/build/lensmesh-test"
+"$native_dir/build/facestretch-test"
+"$native_dir/build/lensrig-test"
+"$native_dir/build/irismesh-test"
+"$native_dir/build/faceevents-test"
+"$native_dir/build/faceinset-test"
+"$native_dir/build/lenshair-test"
+"$native_dir/build/hairhide-test"
+"$native_dir/build/lookat-test"
+"$native_dir/build/densefacemesh-test"
+"$native_dir/build/effectstage-test"
+# The client's own model is checked too when the local bundle is there.
+candide="$native_dir/../Snap Camera/CoreResources.bundle/Candide/candide3reduce14AU"
+if [[ -f "$candide" ]]; then "$native_dir/build/candide-test" "$candide"; else "$native_dir/build/candide-test"; fi
+bundle="$native_dir/../Snap Camera/CoreResources.bundle"
+if [[ -f "$bundle/TrackingData/Mesh_V3/FaceMeshModel.bin" ]]; then "$native_dir/build/facemeshfit-test" "$bundle"; else "$native_dir/build/facemeshfit-test"; fi

@@ -1,0 +1,27 @@
+<RCC>
+    <qresource prefix="/">
+        <file>Main.qml</file>
+        <file>Manager.qml</file>
+        <file>fonts/Bricolage.ttf</file>
+        <file>effects/acid-wash.glsl</file>
+        <file>effects/amber-film.glsl</file>
+        <file>effects/channel-drift.glsl</file>
+        <file>effects/cyanotype.glsl</file>
+        <file>effects/dot-print.glsl</file>
+        <file>effects/frosted-glass.glsl</file>
+        <file>effects/heat-map.glsl</file>
+        <file>effects/ink-wash.glsl</file>
+        <file>effects/melt.glsl</file>
+        <file>effects/mirror-wheel.glsl</file>
+        <file>effects/neon-wire.glsl</file>
+        <file>effects/night-vision.glsl</file>
+        <file>effects/prism-trails.glsl</file>
+        <file>effects/ripple-lens.glsl</file>
+        <file>effects/solarize.glsl</file>
+        <file>effects/stained-glass.glsl</file>
+        <file>effects/stuck-blocks.glsl</file>
+        <file>effects/tape-tear.glsl</file>
+        <file>effects/tilt-focus.glsl</file>
+        <file>effects/aura.glsl</file><file>effects/chroma-smear.glsl</file><file>effects/glitch-storm.glsl</file><file>effects/liquid-chrome.glsl</file><file>effects/pixel-rain.glsl</file><file>effects/time-slices.glsl</file><file>effects/tunnel.glsl</file><file>effects/README.txt</file>
+    </qresource>
+</RCC>

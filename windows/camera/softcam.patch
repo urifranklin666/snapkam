@@ -1,0 +1,216 @@
+diff --git a/src/baseclasses/dllentry.cpp b/src/baseclasses/dllentry.cpp
+index 134414e..208929f 100644
+--- a/src/baseclasses/dllentry.cpp
++++ b/src/baseclasses/dllentry.cpp
+@@ -259,7 +259,9 @@ DllCanUnloadNow()
+ // --- standard WIN32 entrypoints --------------------------------------
+ 
+ 
++#ifdef _MSC_VER
+ extern "C" void __cdecl __security_init_cookie(void);
++#endif
+ extern "C" BOOL WINAPI _DllEntryPoint(HINSTANCE, ULONG, __inout_opt LPVOID);
+ #pragma comment(linker, "/merge:.CRT=.rdata")
+ 
+@@ -275,7 +277,9 @@ DllEntryPoint(
+ {
+     if ( ulReason == DLL_PROCESS_ATTACH ) {
+         // Must happen before any other code is executed.  Thankfully - it's re-entrant
++#ifdef _MSC_VER
+         __security_init_cookie();
++#endif
+     }
+     return _DllEntryPoint(hInstance, ulReason, pv);
+ }
+diff --git a/src/baseclasses/refclock.h b/src/baseclasses/refclock.h
+index df822e0..c82e282 100644
+--- a/src/baseclasses/refclock.h
++++ b/src/baseclasses/refclock.h
+@@ -177,7 +177,7 @@ private:
+ protected:
+     CAMSchedule * m_pSchedule;
+ 
+-    void Restart (IN REFERENCE_TIME rtMinTime = 0I64) ;
++    void Restart (IN REFERENCE_TIME rtMinTime = 0LL) ;
+ };
+ 
+ #endif
+diff --git a/src/baseclasses/wxdebug.cpp b/src/baseclasses/wxdebug.cpp
+index 0e70313..4f2a658 100644
+--- a/src/baseclasses/wxdebug.cpp
++++ b/src/baseclasses/wxdebug.cpp
+@@ -1234,7 +1234,7 @@ CDisp::CDisp(IUnknown *pUnk)
+     hr = pUnk->QueryInterface(IID_IPin, (void **)&pp);
+     if(SUCCEEDED(hr))
+     {
+-        CDisp::CDisp(pp);
++        CDisp shown(pp);
+         pp->Release();
+         return;
+     }
+diff --git a/src/baseclasses/wxutil.cpp b/src/baseclasses/wxutil.cpp
+index b93bafd..05c8afe 100644
+--- a/src/baseclasses/wxutil.cpp
++++ b/src/baseclasses/wxutil.cpp
+@@ -282,7 +282,7 @@ void * __stdcall memmoveInternal(void * dst, const void * src, size_t count)
+ {
+     void * ret = dst;
+ 
+-#ifdef _X86_
++#if defined(_X86_) && defined(_MSC_VER)
+     if (dst <= src || (char *)dst >= ((char *)src + count)) {
+ 
+         /*
+diff --git a/src/baseclasses/wxutil.h b/src/baseclasses/wxutil.h
+index 8397f18..65aeef3 100644
+--- a/src/baseclasses/wxutil.h
++++ b/src/baseclasses/wxutil.h
+@@ -364,7 +364,7 @@ void * __stdcall memmoveInternal(void *, const void *, size_t);
+ 
+ inline void * __cdecl memchrInternal(const void *buf, int chr, size_t cnt)
+ {
+-#ifdef _X86_
++#if defined(_X86_) && defined(_MSC_VER)
+     void *pRet = NULL;
+ 
+     _asm {
+diff --git a/src/softcamcore/DShowSoftcam.cpp b/src/softcamcore/DShowSoftcam.cpp
+index 024d978..506d57c 100644
+--- a/src/softcamcore/DShowSoftcam.cpp
++++ b/src/softcamcore/DShowSoftcam.cpp
+@@ -1,4 +1,5 @@
+ #include "DShowSoftcam.h"
++#include "placeholder.h"
+ 
+ #include <cstring>
+ #include <string>
+@@ -164,18 +165,19 @@ CUnknown * Softcam::CreateInstance(
+ }
+ 
+ Softcam::Softcam(LPUNKNOWN lpunk, const GUID& clsid, HRESULT *phr) :
+-    CSource(NAME("DirectShow Softcam"), lpunk, clsid),
++    CSource(NAME("SnapKam"), lpunk, clsid),
+     m_frame_buffer(FrameBuffer::open()),
+-    m_valid(m_frame_buffer ? true : false),
+-    m_width(m_frame_buffer.width()),
+-    m_height(m_frame_buffer.height()),
+-    m_framerate(m_frame_buffer.framerate())
++    m_valid(true),
++    m_width(m_frame_buffer ? m_frame_buffer.width() : snapkam::placeholderWidth),
++    m_height(m_frame_buffer ? m_frame_buffer.height() : snapkam::placeholderHeight),
++    m_framerate(m_frame_buffer && m_frame_buffer.framerate() > 0.0f ? m_frame_buffer.framerate()
++                                                                    : snapkam::placeholderFramerate)
+ {
+     // This code is okay though it may look strange as the return value is ignored.
+     // Calling the SoftcamStream constructor results in calling the CBaseOutputPin
+     // constructor which registers the instance to this Softcam instance by calling
+     // CSource::AddPin().
+-    (void)new SoftcamStream(phr, this, L"DirectShow Softcam Stream");
++    (void)new SoftcamStream(phr, this, L"SnapKam");
+ }
+ 
+ 
+@@ -368,11 +370,14 @@ Softcam::releaseFrameBuffer()
+ SoftcamStream::SoftcamStream(HRESULT *phr,
+                          Softcam *pParent,
+                          LPCWSTR pPinName) :
+-    CSourceStream(NAME("DirectShow Softcam Stream"), phr, pParent, pPinName),
++    CSourceStream(NAME("SnapKam"), phr, pParent, pPinName),
+     m_valid(pParent->valid()),
+     m_width(pParent->width()),
+     m_height(pParent->height())
+ {
++    // Shown while no sender is running, and again once it stops.
++    m_screenshot.reset(new uint8_t[calcDIBSize(m_width, m_height)]);
++    snapkam::drawPlaceholder(m_screenshot.get(), m_width, m_height);
+ }
+ 
+ 
+@@ -424,27 +429,17 @@ HRESULT SoftcamStream::FillBuffer(IMediaSample *pms)
+                 // We release this stream and will wait a new stream to be available.
+                 getParent()->releaseFrameBuffer();
+ 
+-                // Save the last image for a placeholder.
++                // Back to the placeholder until a sender returns.
+                 const std::size_t size = calcDIBSize(m_width, m_height);
+-                if (!m_screenshot)
+-                {
+-                    m_screenshot.reset(new uint8_t[size]);
+-                }
+-                {
+-                    // Darken the image to indicate that the source is inactive.
+-                    for (std::size_t i = 0; i < size; i++)
+-                    {
+-                        pData[i] /= 4;
+-                    }
+-                }
+-                std::memcpy(m_screenshot.get(), pData, size);
++                snapkam::drawPlaceholder(m_screenshot.get(), m_width, m_height);
++                std::memcpy(pData, m_screenshot.get(), size);
+             }
+         }
+         else
+         {
+             // Waiting for a new stream.
+             m_frame_counter = 0;
+-            Timer::sleep(0.100f);
++            Timer::sleep(0.033f);
+ 
+             const std::size_t size = calcDIBSize(m_width, m_height);
+             std::memcpy(pData, m_screenshot.get(), size);
+diff --git a/src/softcamcore/FrameBuffer.cpp b/src/softcamcore/FrameBuffer.cpp
+index ac6cd04..dd34b6d 100644
+--- a/src/softcamcore/FrameBuffer.cpp
++++ b/src/softcamcore/FrameBuffer.cpp
+@@ -7,8 +7,8 @@
+ namespace softcam {
+ 
+ 
+-const char NamedMutexName[] = "DirectShow Softcam/NamedMutex";
+-const char SharedMemoryName[] = "DirectShow Softcam/SharedMemory";
++const char NamedMutexName[] = "SnapKam Camera/NamedMutex";
++const char SharedMemoryName[] = "SnapKam Camera/SharedMemory";
+ const uint8_t ProtocolVersion = 2;
+ 
+ 
+diff --git a/src/softcamcore/SenderAPI.cpp b/src/softcamcore/SenderAPI.cpp
+index 2599b28..2abb391 100644
+--- a/src/softcamcore/SenderAPI.cpp
++++ b/src/softcamcore/SenderAPI.cpp
+@@ -24,17 +24,29 @@ namespace sender {
+ 
+ CameraHandle    CreateCamera(int width, int height, float framerate)
+ {
+-    if (auto fb = FrameBuffer::create(width, height, framerate))
++    // A camera app that has just let go of the previous sender's frames can
++    // hold them for a few tens of milliseconds more, while it looks for a new
++    // sender: try for up to a second before giving up.
++    Timer timer;
++    for (;;)
+     {
+-        Camera* camera = new Camera{ fb, Timer() };
+-        Camera* expected = nullptr;
+-        if (s_camera.compare_exchange_strong(expected, camera))
++        if (auto fb = FrameBuffer::create(width, height, framerate))
+         {
+-            return camera;
++            Camera* camera = new Camera{ fb, Timer() };
++            Camera* expected = nullptr;
++            if (s_camera.compare_exchange_strong(expected, camera))
++            {
++                return camera;
++            }
++            delete camera;
++            return nullptr;
++        }
++        if (timer.get() >= 1.0f)
++        {
++            return nullptr;
+         }
+-        delete camera;
++        Timer::sleep(0.02f);
+     }
+-    return nullptr;
+ }
+ 
+ void            DeleteCamera(CameraHandle camera)

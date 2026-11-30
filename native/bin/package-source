@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 || ! $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+    echo "Usage: $0 VERSION OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+
+project=$(cd "$(dirname "$0")/../.." && pwd)
+output=$(realpath "$2")
+name="snapkam-$1"
+archive=$(mktemp --tmpdir="$output" ".${name}.XXXXXX")
+trap 'rm -f -- "$archive"' EXIT
+staging=$(mktemp -d)
+trap 'rm -rf -- "$staging"; rm -f -- "$archive"' EXIT
+
+root="$staging/$name"
+mkdir -p "$root/native/bin" "$root/native/src" "$root/native/tests/fixtures"
+cp -- "$project/LICENSE" "$root/"
+cp -- "$project/native/RELEASE.md" "$root/README.md"
+cp -- "$project/native/snapkam.pro" "$root/native/"
+cp -- "$project/native/bin/"{build,setup-face,test,test-gpu,test-tracking} "$root/native/bin/"
+cp -- "$project/native/src/"*.{cpp,h,qml,qrc} "$root/native/src/"
+mkdir -p "$root/native/src/fonts" "$root/native/src/effects"
+cp -- "$project/native/src/effects/"* "$root/native/src/effects/"
+cp -- "$project/native/src/fonts/"* "$root/native/src/fonts/"
+cp -- "$project/native/tests/"*.cpp "$root/native/tests/"
+cp -- "$project/native/tests/fixtures/butterfly-warp.json" "$root/native/tests/fixtures/"
+
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+    -C "$staging" -cf - "$name" | gzip -n > "$archive"
+chmod 644 "$archive"
+ln -T -- "$archive" "$output/$name.tar.gz"
+sha256sum "$output/$name.tar.gz"

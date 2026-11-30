@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Set up the face landmark helper for tools/face_landmarks.py in the ignored
+# runtime directory: a Python virtual environment with the LiteRT (TensorFlow
+# Lite) runtime, and the MediaPipe face landmark model (468 points) and
+# full-range face detector (both Apache-2.0) as published by Google.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+target="$PWD/runtime/face-landmarks"
+mkdir -p "$target"
+if [[ ! -x "$target/venv/bin/python" ]]; then
+    python3 -m venv "$target/venv"
+fi
+"$target/venv/bin/pip" install --quiet --disable-pip-version-check 'ai-edge-litert==2.4.1' numpy
+
+fetch() { # name, sha256
+    local model="$target/$1"
+    if [[ ! -f "$model" ]] || ! echo "$2  $model" | sha256sum --check --status; then
+        local scratch
+        scratch=$(mktemp -d)
+        curl --fail --location --retry 2 -o "$scratch/model.tflite" "https://storage.googleapis.com/mediapipe-assets/$1"
+        echo "$2  $scratch/model.tflite" | sha256sum --check
+        mv -- "$scratch/model.tflite" "$model"
+        rmdir -- "$scratch"
+    fi
+}
+fetch face_landmark.tflite 1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814
+fetch face_detection_full_range.tflite 3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b
+echo "Face landmarks are ready: snapkam --gpu-engine starts tools/face_landmarks.py and tools/face_detector.py by itself."

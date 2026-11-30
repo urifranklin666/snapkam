@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Take an archive made by native/bin/pack-local into this copy of the repository and make
+# SnapKam ready to run: the files go to their places, then the face library, the Python
+# environments (these download packages) and the program are built. Files already here are
+# kept. Settings in the archive are taken only when this user has none.
+#
+#   native/bin/unpack-local ARCHIVE.tar
+set -euo pipefail
+archive=$(realpath -- "${1:?usage: native/bin/unpack-local ARCHIVE.tar}")
+cd "$(dirname "$0")/../.."
+tar -xf "$archive" --skip-old-files --exclude='settings/*'
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+if [[ ! -e "$config/snapkam" ]] && tar -tf "$archive" settings/snapkam > /dev/null 2>&1; then
+    mkdir -p "$config"
+    tar -xf "$archive" -C "$config" --strip-components=1 settings/snapkam
+    echo "Settings and own effects put in $config/snapkam"
+fi
+tools/setup-face-landmarks
+tools/setup-segmentation
+tools/setup-hair-mask
+native/bin/setup-face
+echo "Ready: native/build/snapkam"

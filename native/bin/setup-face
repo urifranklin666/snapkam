@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Build the optional CPU-only landmark dependency in the project's ignored build directory.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build/face-deps/share
+prefix="$PWD/build/face-deps"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+if ! PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" pkg-config --exists dlib-1; then
+    git clone --quiet --branch v20.0 --depth 1 https://github.com/davisking/dlib.git "$scratch/dlib"
+    test "$(git -C "$scratch/dlib" rev-parse HEAD)" = 2e0b3846b4dcd0953951a9c0172503c666975229
+    cmake -S "$scratch/dlib/dlib" -B "$scratch/build" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DDLIB_NO_GUI_SUPPORT=ON -DDLIB_USE_CUDA=OFF -DDLIB_USE_BLAS=OFF -DDLIB_USE_LAPACK=OFF \
+        -DDLIB_LINK_WITH_SQLITE3=OFF -DDLIB_USE_FFMPEG=OFF -DDLIB_JPEG_SUPPORT=OFF \
+        -DDLIB_PNG_SUPPORT=OFF -DDLIB_GIF_SUPPORT=OFF -DDLIB_WEBP_SUPPORT=OFF -DDLIB_JXL_SUPPORT=OFF
+    cmake --build "$scratch/build" --parallel 4
+    cmake --install "$scratch/build"
+fi
+
+model="$prefix/share/shape_predictor_68_face_landmarks.dat"
+if [[ ! -f "$model" ]] || ! echo "fbdc2cb80eb9aa7a758672cbfdda32ba6300efe9b6e6c7a299ff7e736b11b92f  $model" | sha256sum --check --status; then
+    curl --fail --location --retry 2 https://dlib.net/files/shape_predictor_68_face_landmarks.dat.bz2 -o "$scratch/shape.bz2"
+    echo "7d6637b8f34ddb0c1363e09a4628acb34314019ec3566fd66b80c04dda6980f5  $scratch/shape.bz2" | sha256sum --check
+    bzip2 -dc "$scratch/shape.bz2" > "$scratch/shape.dat"
+    echo "fbdc2cb80eb9aa7a758672cbfdda32ba6300efe9b6e6c7a299ff7e736b11b92f  $scratch/shape.dat" | sha256sum --check
+    mv -- "$scratch/shape.dat" "$model"
+fi
+./bin/build -j4

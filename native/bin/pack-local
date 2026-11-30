@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Put everything SnapKam needs that the repository does not hold into one archive, to carry to
+# another Linux computer: the Lens catalog with its pictures and kinds, Snap Camera's
+# CoreResources.bundle, the tracking and segmentation models, and (with --settings) this user's
+# settings and own effects. The Python environments and the built program are not included: they
+# hold this computer's paths, and native/bin/unpack-local makes them again there.
+#
+#   native/bin/pack-local [--settings] [OUTPUT.tar]     (default: dist/snapkam-local.tar)
+#
+# The archive holds other people's Lenses and Snap's files: keep it private.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+settings=0
+if [[ "${1:-}" == --settings ]]; then
+    settings=1
+    shift
+fi
+out=${1:-dist/snapkam-local.tar}
+mkdir -p "$(dirname "$out")"
+items=()
+for item in "Snap Camera/CoreResources.bundle" runtime/ravenous-catalog/catalog.json runtime/ravenous-catalog/assets \
+    runtime/lens-thumbnails runtime/lens-tags.json runtime/face-mesh-model runtime/face-landmarks/face_detection_full_range.tflite \
+    runtime/face-landmarks/face_landmark.tflite runtime/segmentation/selfie-landscape.onnx runtime/hair-mask/selfie_multiclass_256x256.tflite \
+    native/build/face-deps/share/shape_predictor_68_face_landmarks.dat; do
+    if [[ -e "$item" ]]; then
+        items+=("$item")
+    else
+        echo "left out (not here): $item" >&2
+    fi
+done
+# Lens packages and models are already compressed, so the archive is not.
+tar -cf "$out" "${items[@]}"
+if ((settings)) && [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}/snapkam" ]]; then
+    tar -rf "$out" -C "${XDG_CONFIG_HOME:-$HOME/.config}" --transform 's,^snapkam,settings/snapkam,' snapkam
+fi
+echo "$(du -h "$out" | cut -f1)  $out"
+echo "On the other computer: clone the repository, then native/bin/unpack-local $(basename "$out")"

@@ -1,0 +1,76 @@
+#pragma once
+
+#include "colorlut.h"
+#include "facetracker.h"
+
+#include <functional>
+#include <memory>
+
+// A whole-Lens engine that can stand in for the built-in CPU effects. main.cpp
+// installs the GPU engine through LensRenderer::engineFactory, which keeps
+// this class free of its dependencies.
+struct LensEngine {
+    virtual ~LensEngine() = default;
+    // `frame` has the output size. Returns a null image when the frame could not be drawn.
+    virtual QImage render(const QImage &frame, double time) = 0;
+    virtual void resetTracking() = 0;
+    // A tap on the picture at (x, y), each from 0 to 1, y from the top.
+    virtual void tap(QPointF position) { Q_UNUSED(position); }
+    virtual QString status() const = 0;
+};
+using LensEngineFactory = std::function<std::unique_ptr<LensEngine>(
+    const QString &archivePath, const QString &faceModel, const QString &coreResources, QString &error)>;
+
+// Owns the per-stream state shared by camera, virtual output, and offline rendering.
+class LensRenderer {
+public:
+    static constexpr QSize defaultOutputSize { 1280, 720 };
+
+    explicit LensRenderer(QSize outputSize = defaultOutputSize)
+        : outputSize(outputSize)
+    {
+    }
+    bool loadArchive(
+        const QString &path, QString &error, const QString &faceModel, const QString &coreResources);
+    bool loadColorLut(const QString &path) { return colorLut.load(path); }
+    bool loadColorMask(const QString &path) { return colorLut.loadMask(path, outputSize); }
+    bool hasColorLut() const { return colorLut.available(); }
+    QSize frameSize() const { return outputSize; }
+    void resetTracking()
+    {
+        faceTracker.reset();
+        if (engine)
+            engine->resetTracking();
+    }
+    void tap(QPointF position)
+    {
+        if (engine)
+            engine->tap(position);
+    }
+    // When set, loadArchive hands the Lens to this engine and the CPU effects are not used.
+    static inline LensEngineFactory engineFactory;
+    QImage render(const QImage &source, double time, int look = 0);
+    QStringList lookNames() const { return names; }
+    double colorIntensity = 1;
+    double retouchIntensity = 0;
+    QString faceStatus;
+
+private:
+    std::unique_ptr<LensEngine> engine;
+    QSize outputSize;
+    bool archiveLoaded = false;
+    int lookupOrder = -1;
+    QList<VideoPass> videoPasses;
+    QStringList names;
+    QList<ColorLut> looks;
+    ColorLut colorLut;
+    QSize blurSize;
+    QImage vignette;
+    FaceTracker faceTracker;
+    QList<Triangle> triangles, mouthTriangles;
+    QList<FaceLayer> faceLayers;
+    FaceWarpSettings faceWarps;
+    QList<HeadMeshInstance> headMeshes;
+    QList<EyeMesh> eyeMeshes;
+    QList<FaceProjection> faceProjections;
+};

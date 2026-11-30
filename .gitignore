@@ -1,0 +1,13 @@
+/runtime/*
+!/runtime/own-bundle/
+/evidence/
+/upstream/
+/server/cache/
+/server/assets/
+/native/build/
+/dist/
+/build/
+/Snap Camera/
+*.exe
+*.pkg
+__pycache__/

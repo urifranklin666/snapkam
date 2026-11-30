@@ -1,0 +1,95 @@
+SnapKam for Windows: third-party software
+==========================================
+
+SnapKam itself is released under the MIT License (LICENSE.txt). The Windows
+build includes the following software from others, each under its own
+licence. The licence texts are those published at the addresses given.
+
+Snap Inc.'s files are NOT included. SnapKam downloads the Snap Camera 1.21.0
+installer from a public archive on the user's request, keeps only its
+CoreResources.bundle folder, and deletes the rest. Lenses belong to their
+creators. SnapKam is not made by, affiliated with, or endorsed by Snap Inc.
+
+Qt 6 (Core, Gui, Qml, Quick, Quick Controls, Multimedia, Network, Svg,
+Concurrent, and the plugins windeployqt adds)
+    The Qt Company and other contributors. GNU LGPL version 3.
+    https://www.qt.io/licensing/  Source: https://download.qt.io/official_releases/qt/
+    Qt is linked dynamically: its DLLs in this folder can be replaced with
+    other builds of the same version. The builds used are MSYS2's
+    (https://packages.msys2.org/, sources at https://github.com/msys2/MINGW-packages).
+
+FFmpeg (used by Qt Multimedia)
+    The FFmpeg developers. GNU LGPL version 2.1 or later (as built by MSYS2).
+    https://ffmpeg.org/legal.html
+
+ANGLE (EGL and OpenGL ES over Direct3D)
+    The ANGLE Project Authors. BSD 3-Clause License.
+    https://chromium.googlesource.com/angle/angle/+/HEAD/LICENSE
+
+softcam (the base of the SnapKam camera, snapkam-camera64.dll and snapkam-camera32.dll)
+    Copyright (c) 2020 tshino. MIT License.
+    https://github.com/tshino/softcam
+
+DirectShow BaseClasses (part of softcam)
+    Microsoft Corporation. MIT License.
+    https://github.com/microsoft/Windows-classic-samples
+
+innoextract (unpacks the Snap Camera installer)
+    Daniel Scharrer. zlib License.
+    https://constexpr.org/innoextract/
+
+libarchive
+    Tim Kientzle and contributors. BSD 2-Clause License.
+    https://www.libarchive.org/
+
+Zstandard (zstd)
+    Meta Platforms, Inc. BSD License.
+    https://github.com/facebook/zstd
+
+Duktape (runs Lens scripts)
+    Sami Vaarala and contributors. MIT License.
+    https://duktape.org/
+
+dlib (face tracking)
+    Davis E. King. Boost Software License 1.0.
+    http://dlib.net/
+    The 68-point face model dlib publishes is not included: SnapKam downloads
+    it on the user's request. It was trained on the iBUG 300-W dataset, whose
+    licence excludes commercial use.
+
+GCC runtime libraries (libgcc, libstdc++, libwinpthread)
+    Free Software Foundation and MinGW-w64 contributors. GNU GPL version 3
+    with the GCC Runtime Library Exception; winpthreads under MIT/BSD terms.
+    https://gcc.gnu.org/  https://www.mingw-w64.org/
+
+Python 3.12 (the python folder, for SnapKam's helpers)
+    Python Software Foundation. PSF License Agreement. python/LICENSE.txt.
+    https://www.python.org/
+
+LiteRT (ai-edge-litert)
+    Google LLC. Apache License 2.0.
+    https://github.com/google-ai-edge/LiteRT
+
+ONNX Runtime
+    Microsoft Corporation. MIT License.
+    https://github.com/microsoft/onnxruntime
+
+NumPy
+    NumPy Developers. BSD 3-Clause License.
+    https://numpy.org/
+
+flatbuffers, protobuf, ml_dtypes, tqdm, typing-extensions, packaging,
+backports.strenum (installed with the above)
+    Each under its own licence (Apache 2.0, BSD 3-Clause, MIT, PSF or
+    similar), recorded in python/Lib/site-packages/*.dist-info.
+
+MediaPipe models (runtime folder: face landmarks, face detection,
+selfie segmentation, multi-class selfie segmentation)
+    Google LLC. Apache License 2.0. The segmentation model's ONNX
+    conversion is onnx-community's.
+    https://github.com/google-ai-edge/mediapipe
+    https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape
+
+Bricolage Grotesque (the interface typeface)
+    The Bricolage Grotesque Project Authors. SIL Open Font License 1.1.
+    https://github.com/ateliertriay/bricolage

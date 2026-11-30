@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Run the patched Snap Camera, local preservation server and Linux camera bridges."""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    manager_mode = parser.add_mutually_exclusive_group()
+    manager_mode.add_argument('--manage', action='store_true', help='Open the Snapcam Manager interface')
+    manager_mode.add_argument('--import-lens', metavar='LINK', help='Import a Snapchat Lens into the local catalog')
+    parser.add_argument('--device', default='/dev/video0', help='V4L2 input webcam')
+    parser.add_argument('--output', default='/dev/video10', help='Dedicated V4L2 loopback device')
+    parser.add_argument('--preview-only', action='store_true')
+    parser.add_argument('--test-pattern', action='store_true')
+    parser.add_argument('--offline', action='store_true')
+    parser.add_argument('--catalog', type=Path, help='Use this local Lens catalog and its assets directory')
+    parser.add_argument('--external-server', action='store_true', help='Use the running loopback server on port 5645')
+    graphics = parser.add_mutually_exclusive_group()
+    graphics.add_argument('--software-gl', action='store_true', help='Use Mesa software OpenGL for Wine')
+    graphics.add_argument('--vulkan', action='store_true', help='Run the Wine OpenGL engine on Vulkan through Mesa Zink')
+    parser.add_argument('--gpu-ui', action='store_true', help='Use hardware rendering for the Qt preview and controls')
+    parser.add_argument('--resolution', choices=('1080p', '720p'), default='1080p',
+                        help='Input and Lens render resolution (default: 1080p)')
+    args = parser.parse_args()
+    if args.manage or args.import_lens:
+        manager = ROOT / 'native/build/snapkam'
+        if not manager.is_file():
+            parser.error('Build Snapcam Manager first with ./native/bin/build -j4')
+        command = ['--manage'] if args.manage else ['--import-to-catalog', args.import_lens]
+        os.execv(str(manager), [str(manager), *command])
+    if args.gpu_ui and args.software_gl:
+        parser.error('--gpu-ui cannot be combined with --software-gl')
+    if args.external_server and args.catalog:
+        parser.error('--catalog configures the built-in server and cannot be used with --external-server')
+    catalog = args.catalog.resolve() if args.catalog else None
+    if catalog and not catalog.is_file():
+        parser.error(f'Lens catalog does not exist: {catalog}')
+    os.chdir(ROOT)
+    runtime = ROOT / 'runtime'
+    runtime.mkdir(exist_ok=True)
+    lock = (runtime / 'launch.lock').open('w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        parser.error('Snap Camera Linux is already running')
+    client = runtime / 'app/Snap Camera Linux.exe'
+    if not client.is_file():
+        parser.error('Run ./setup.sh with the original installer first')
+    if not args.preview_only:
+        device = Path(args.output)
+        if not device.exists():
+            parser.error(f'{device} missing; create a dedicated device with:\n'
+                         f"sudo v4l2loopback-ctl add -n 'Snap Camera Linux' -x 1 {device}")
+        card = Path('/sys/class/video4linux') / device.name / 'name'
+        if not card.is_file() or card.read_text().strip() != 'Snap Camera Linux':
+            parser.error('Output must be a dedicated loopback device named Snap Camera Linux')
+        if not args.test_pattern and Path(args.device).resolve() == device.resolve():
+            parser.error('Input and output cannot be the same device')
+    ports = (5647, *(() if args.preview_only else (5648,)))
+    for port in (*(() if args.external_server else (5645,)), *ports):
+        with socket.socket() as check:
+            check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                check.bind(('127.0.0.1', port))
+            except OSError:
+                parser.error(f'Loopback port {port} is already in use; stop the previous server/bridge')
+    env = os.environ.copy()
+    env['WINEPREFIX'] = str(runtime / 'prefix')
+    env['WINEDEBUG'] = '-all'
+    env['WINEDLLOVERRIDES'] = 'sc,SCReadWrite=n'
+    env['SNAPCAM_RESOLUTION'] = args.resolution
+    size = {'1080p': '1920x1080', '720p': '1280x720'}[args.resolution]
+    if args.gpu_ui:
+        env['QT_QUICK_BACKEND'] = ''
+        env['QSG_RENDER_LOOP'] = 'basic'
+    if args.software_gl or args.vulkan:
+        env.setdefault('QT_QUICK_BACKEND', 'software')
+        env['__GLX_VENDOR_LIBRARY_NAME'] = 'mesa'
+        mesa_egl = Path('/usr/share/glvnd/egl_vendor.d/50_mesa.json')
+        if mesa_egl.is_file():
+            env['__EGL_VENDOR_LIBRARY_FILENAMES'] = str(mesa_egl)
+        if args.software_gl:
+            env['LIBGL_ALWAYS_SOFTWARE'] = '1'
+        else:
+            env.pop('LIBGL_ALWAYS_SOFTWARE', None)
+            env['MESA_LOADER_DRIVER_OVERRIDE'] = 'zink'
+            env['GALLIUM_DRIVER'] = 'zink'
+            env.setdefault('LIBGL_KOPPER_DRI2', 'true')
+    logdir = runtime / 'logs'
+    logdir.mkdir(exist_ok=True)
+    children, logs = [], []
+
+    def start(command, name):
+        log = (logdir / (name + '.log')).open('w')
+        logs.append(log)
+        process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+        children.append((name, process))
+        return process
+
+    def interrupted(_signal, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        server_args = ['--offline'] if args.offline or catalog else []
+        if catalog:
+            server_args += ['--catalog', str(catalog), '--assets', str(catalog.parent / 'assets')]
+        if not args.external_server:
+            start([sys.executable, 'server/server.py', *server_args], 'server')
+        start([sys.executable, 'bridge/capture.py', '--size', size,
+               *(['--test-pattern'] if args.test_pattern else ['--device', args.device])], 'capture')
+        if not args.preview_only:
+            start([sys.executable, 'bridge/sink.py', '--size', size, '--device', args.output], 'sink')
+            start(['wine', 'runtime/app/snap-output.exe'], 'output')
+        # Wait for local listeners before the client requests a camera.
+        for port in (5645, 5647, *(() if args.preview_only else (5648,))):
+            deadline = time.monotonic() + 15
+            while True:
+                # Bind fails when a listener has acquired the port, without opening a stream.
+                with socket.socket() as probe:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        probe.bind(('127.0.0.1', port))
+                    except OSError:
+                        break
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f'Service on {port} failed to start; see {logdir}')
+                time.sleep(0.1)
+        app = start(['wine', str(client), '-platform', 'windows:fontengine=freetype'], 'client')
+        print(f'Snap Camera Linux started. Logs: {logdir}', flush=True)
+        while app.poll() is None:
+            for name, process in children:
+                if process is not app and process.poll() is not None:
+                    raise RuntimeError(f'{name} exited with {process.returncode}; see {logdir}')
+            time.sleep(0.5)
+        return app.returncode
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        for _, process in reversed(children):
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+        for _, process in children:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        for log in logs:
+            log.close()
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except RuntimeError as error:
+        sys.exit(str(error))

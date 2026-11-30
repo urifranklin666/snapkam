@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Set up person segmentation for tools/segment.py in the ignored runtime directory:
+# a Python virtual environment with ONNX Runtime, and the MediaPipe selfie
+# segmentation model (landscape variant, Apache-2.0) converted to ONNX.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+target="$PWD/runtime/segmentation"
+mkdir -p "$target"
+if [[ ! -x "$target/venv/bin/python" ]]; then
+    python3 -m venv "$target/venv"
+fi
+"$target/venv/bin/pip" install --quiet --disable-pip-version-check 'onnxruntime==1.32.0'
+
+model="$target/selfie-landscape.onnx"
+sum=7a0adcfdb1715d3b0ff0f61486d8a181c33f4a208343a5abfccbc6540e872d24
+if [[ ! -f "$model" ]] || ! echo "$sum  $model" | sha256sum --check --status; then
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    curl --fail --location --retry 2 -o "$scratch/model.onnx" \
+        https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape/resolve/main/onnx/model.onnx
+    echo "$sum  $scratch/model.onnx" | sha256sum --check
+    mv -- "$scratch/model.onnx" "$model"
+fi
+echo "Segmentation is ready: $target/venv/bin/python tools/segment.py INPUT.png MASK.png"

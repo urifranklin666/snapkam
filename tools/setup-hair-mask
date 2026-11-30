@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Set up the hair mask helper for tools/hair_mask.py in the ignored runtime
+# directory: the MediaPipe multi-class selfie segmentation model (Apache-2.0, as
+# published by Google), which marks hair apart from skin, clothes and
+# background. It runs in the face landmark helper's Python environment
+# (tools/setup-face-landmarks, run first when that is missing).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ ! -x runtime/face-landmarks/venv/bin/python ]]; then
+    tools/setup-face-landmarks
+fi
+target="$PWD/runtime/hair-mask"
+mkdir -p "$target"
+model="$target/selfie_multiclass_256x256.tflite"
+sum=c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0
+if [[ ! -f "$model" ]] || ! echo "$sum  $model" | sha256sum --check --status; then
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    curl --fail --location --retry 2 -o "$scratch/model.tflite" \
+        https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite
+    echo "$sum  $scratch/model.tflite" | sha256sum --check
+    mv -- "$scratch/model.tflite" "$model"
+fi
+echo "The hair mask is ready: runtime/face-landmarks/venv/bin/python tools/hair_mask.py INPUT.png MASK.png"

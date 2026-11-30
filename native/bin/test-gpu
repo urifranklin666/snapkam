@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Compares GPU post-effect passes with the CPU implementations.
+# usage: test-gpu <lens archive> <CoreResources.bundle/scenarium> [output directory]
+set -euo pipefail
+native_dir=$(cd "$(dirname "$0")/.." && pwd)
+(
+    cd "$native_dir"
+    mkdir -p build
+    c++ -std=c++17 -O2 -fPIC -Wall -Wextra -Isrc tests/gpupass_test.cpp src/gpucontext.cpp src/gpupass.cpp \
+        src/lensmaterial.cpp src/lensmesh.cpp src/lensrig.cpp src/lensrenderplan.cpp src/lensshader.cpp src/shaderpreprocessor.cpp src/colorlut.cpp src/lensarchive.cpp \
+        src/lensframe.cpp src/facemesh.cpp src/headmesh.cpp src/headpose.cpp src/winglighting.cpp src/facewarp.cpp \
+        src/headmeshload.cpp src/eyemesh.cpp src/scenerecords.cpp src/retouch.cpp \
+        $(pkg-config --cflags --libs Qt6Concurrent Qt6Gui libarchive libzstd egl glesv2) -o build/gpupass-test
+    c++ -std=c++17 -O2 -fPIC -Wall -Wextra -Isrc tests/gpucontext_test.cpp src/gpucontext.cpp \
+        $(pkg-config --cflags --libs Qt6Gui egl glesv2) -o build/gpucontext-test
+)
+"$native_dir/build/gpucontext-test"
+"$native_dir/build/gpupass-test" "$@"

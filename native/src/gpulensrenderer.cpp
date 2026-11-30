@@ -1,0 +1,1401 @@
+#include "densefacemesh.h"
+#include "facepointmask.h"
+#include "hairhide.h"
+#include "gpulensrenderer.h"
+#include "faceinset.h"
+
+#include "facestretch.h"
+#include "headpose.h"
+#include "trackedfacemesh.h"
+
+#include "lensarchive.h"
+#include "scenerecords.h"
+
+#include <QPainter>
+#include <QPolygonF>
+#include <QDir>
+#include <QFile>
+#include <QElapsedTimer>
+#include <QMap>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+// Degrees about the head's x axis added to the Candide fit's rotation when it
+// is used to place head-bound objects (SNAPCAM_HEAD_CANDIDE). By the shared
+// anchor points the model's axes and the head binding's differ by about 2
+// degrees; the fit itself reads about 24 degrees too far down, because it can
+// shorten a face only by tipping it. -25 makes it agree with the four-point
+// pose on two faces. SNAPCAM_HEAD_PITCH overrides it.
+const float headPitchOffset = -25;
+// Vertical field of view of the tracking camera, in degrees: the head pose's
+// focal length is 368.118/360 frame heights (see headpose.cpp).
+const float deviceFieldOfView = 52.1136f;
+// From the Candide model's units to the head binding's centimetres: the scale
+// and offset that take the model's eye points to where the head pose has them
+// (see "Glasses too high on the user's face" in native/lens-engine.md). The
+// two sets of axes differ by about 2 degrees, which is left out.
+const float candideToHeadScale = 9.885f;
+const QVector3D candideToHeadOffset(0, 7.537f, 9.293f);
+// An eyeball's radius and an iris's, in centimetres: the eyeball's from where the client's own
+// eyeball middles sit behind the face mesh's eye patches (1.3), the iris's a usual human one.
+const float eyeballRadius = 1.25f, irisRadius = 0.6f;
+// Lip gap, in Candide units, that is not yet a jaw opening (see where it is used).
+const double jawDeadZone = 0.069;
+// How much further the lower lip's attachment point goes than the lips are seen to part (fitted with the dead zone:
+// see "How far the jaw is open" in lens-engine.md).
+const double jawGain = 7.0;
+// The face mesh's texture layout against the face-mask one (see trackedfacemesh.h).
+// Read off two Lens textures made for the face mesh: their eyes are 0.275
+// apart at v = 0.34 and their mouth at v = 0.65, where the face-mask layout
+// has 0.437, 0.475 and 0.77.
+const FaceLayout faceMeshLayout{0.63f, 1.05f, 0.0f, -0.134f};
+}
+
+GpuLensRenderer::GpuLensRenderer() = default;
+GpuLensRenderer::~GpuLensRenderer() = default;
+
+// Runs a script host call on its own thread and waits for it up to the time
+// limit. Everything `call` uses must be captured by value: after a timeout the
+// thread is left running and this object goes on without it.
+bool GpuLensRenderer::guarded(const std::function<bool(QString &)> &call, QString &error)
+{
+    struct State {
+        std::mutex mutex;
+        std::condition_variable finished;
+        bool done = false, ok = false;
+        QString error;
+    };
+    const auto state = std::make_shared<State>();
+    std::thread worker([state, call] {
+        QString problem;
+        const bool ok = call(problem);
+        const std::lock_guard<std::mutex> lock(state->mutex);
+        state->ok = ok;
+        state->error = problem;
+        state->done = true;
+        state->finished.notify_all();
+    });
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (state->finished.wait_for(lock, std::chrono::milliseconds(options.scriptTimeoutMs), [&] { return state->done; })) {
+        lock.unlock();
+        worker.join();
+        error = state->error;
+        return state->ok;
+    }
+    lock.unlock();
+    if (options.endProcessOnScriptTimeout) {
+        static const char message[] = "A Lens script did not finish within its time limit.\n";
+        (void)!write(2, message, sizeof message - 1);
+        _exit(4);
+    }
+    worker.detach();
+    host.reset();
+    scriptProblem = QStringLiteral("A Lens script did not finish in time; scripts are off for this Lens.");
+    error = scriptProblem;
+    return false;
+}
+
+bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions &settings, double time, QString &error)
+{
+    archive = archiveBytes;
+    options = settings;
+    resolved = false;
+    resolveCache = {};
+    resolvedLists.clear();
+    faceDetectors.clear();
+    faceEventQueue.clear();
+    trackedHeads.clear();
+    scriptState = {};
+    scriptProblem.clear();
+    host.reset();
+    if (!runner.init(QDir(options.coreResources).filePath("scenarium"), error))
+        return false;
+    trackFaces = !options.faceModel.isEmpty();
+    if (trackFaces) {
+        const QDir landmarks(QDir(options.coreResources).filePath("Landmarks"));
+        if (!tracker.load(options.faceModel, error) ||
+            !faceTrianglesFor(landmarks.path(), false, faceTriangles) ||
+            !faceTrianglesFor(landmarks.path(), true, mouthTriangles)) {
+            error = QStringLiteral("Face tracking: %1")
+                        .arg(error.isEmpty() ? QStringLiteral("could not read the face triangle lists.") : error);
+            return false;
+        }
+        // The original's face model gives the head's rotation for 3D objects. Without it four landmarks do.
+        QString candideError;
+        loadCandide(QDir(options.coreResources).filePath("Candide/candide3reduce14AU"), candide, candideError);
+        // The original's face mesh, for Lenses that draw on the tracked face.
+        // SNAPCAM_FACE_STANDIN=1 keeps the stand-in built from the tracked points, for comparing the two.
+        QString faceMeshError;
+        if (qEnvironmentVariableIntValue("SNAPCAM_FACE_STANDIN") || !loadFaceMesh(options.coreResources, faceMeshModel, faceFitter, faceMeshError)) {
+            faceMeshModel = {};
+            faceFitter = {};
+        }
+        // Without those files: the mesh our own tracker follows, when the bundle folder has its layout
+        // (densefacemesh.h). It is used only while that tracker is the one following the face.
+        denseFace = {};
+        if (faceMeshModel.isEmpty()) {
+            QString denseError;
+            if (loadDenseFaceMesh(QDir(options.coreResources).filePath("FaceMesh/face_mesh_uv.obj"), denseFace, denseError))
+                loadDenseFacePatches(QDir(options.coreResources).filePath("FaceMesh/face_mesh_patches.obj"), denseFace, denseError);
+        }
+        eyeballs = {};
+        QFile eyeballFile(QDir(options.coreResources).filePath("TrackingData/Mesh_V3/EyeballsFitter.bin"));
+        if (!faceMeshModel.isEmpty() && eyeballFile.open(QIODevice::ReadOnly))
+            readEyeballCentres(eyeballFile.readAll(), eyeballs, faceMeshError);
+        headFits.clear();
+        if (!options.landmarkProgram.isEmpty())
+            tracker.useLandmarkHelper(options.landmarkProgram, options.landmarkArguments);
+        if (!options.landmarkProgram.isEmpty() && options.landmarkWaitMs > 0)
+            tracker.landmarkHelperReady(options.landmarkWaitMs);
+        if (!options.landmarkProgram.isEmpty() && !options.detectorProgram.isEmpty())
+            tracker.useFaceDetector(options.detectorProgram, options.detectorArguments);
+    }
+    if (options.runScripts) {
+        QString sceneError;
+        const auto records =
+            decodeSceneRecords(archiveMember(archive, "scene.scn", 16 * 1024 * 1024), sceneError).value("records").toArray();
+        host = std::make_shared<LensScriptHost>();
+        const auto bytes = archive;
+        const auto call = [scripts = host, records, bytes, time](QString &problem) {
+            return scripts->start(
+                records,
+                [bytes](const QString &path) {
+                    return archiveMember(bytes, path.split('/', Qt::SkipEmptyParts).join('/').toUtf8(), 8 * 1024 * 1024);
+                },
+                time, problem);
+        };
+        if (!guarded(call, error)) {
+            if (!host) // timed out: go on without scripts
+                error.clear();
+            else
+                return false;
+        } else {
+            scriptState = host->result();
+        }
+    }
+    runner.release();
+    return true;
+}
+
+// Advances the scripts one frame and brings `draws` up to date for `time`.
+bool GpuLensRenderer::prepare(double time, QString &error)
+{
+    QElapsedTimer clock;
+    clock.start();
+    QList<QPointF> waiting;
+    {
+        const std::lock_guard<std::mutex> lock(tapMutex);
+        waiting.swap(taps);
+    }
+    for (const QPointF &position : std::as_const(waiting)) {
+        if (!host)
+            break;
+        const auto touch = [scripts = host, position](QString &problem) { return scripts->tap(position.x(), position.y(), problem); };
+        if (guarded(touch, error))
+            scriptState = host->result();
+        else if (host)
+            return false;
+        else
+            error.clear();
+    }
+    if (host && !trackedHeads.isEmpty()) {
+        const auto give = [scripts = host, places = trackedHeads](QString &problem) { return scripts->setTracked(places, problem); };
+        if (guarded(give, error))
+            scriptState = host->result();
+        else if (host)
+            return false;
+        else
+            error.clear();
+    }
+    const auto queued = std::exchange(faceEventQueue, {});
+    for (const auto &event : queued) {
+        if (!host)
+            break;
+        const auto send = [scripts = host, event](QString &problem) { return scripts->faceEvent(event.first, event.second, problem); };
+        if (guarded(send, error))
+            scriptState = host->result();
+        else if (host)
+            return false;
+        else
+            error.clear();
+    }
+    if (host) {
+        const auto call = [scripts = host, time](QString &problem) { return scripts->update(time, 1.0 / 30, problem); };
+        if (guarded(call, error))
+            scriptState = host->result();
+        else if (host)
+            return false;
+        else
+            error.clear();
+    }
+    scriptMs = clock.nsecsElapsed() / 1e6;
+    clock.restart();
+    const auto enabled = scriptEnabledStates(scriptState);
+    const auto masks = scriptCameraMasks(scriptState);
+    const LensSceneWrites sceneWrites = scriptSceneWrites(scriptState);
+    // Decoding the archive is the slow part, so it is only redone when the
+    // scene itself changes: animated textures, or scripts toggling visuals.
+    // Lists resolved before are kept, keyed by what a resolve depends on: an
+    // animated Lens returns to the same frames of its textures every loop.
+    // SNAPCAM_NO_RESOLVE_CACHE=1 resolves afresh, for comparing.
+    static const bool keepLists = !qEnvironmentVariableIntValue("SNAPCAM_NO_RESOLVE_CACHE");
+    const QList<int> animation = resolved && base.animated ? lensAnimationState(resolveCache, time) : QList<int>();
+    if (!resolved || base.animated || enabled != resolvedEnabled || masks != resolvedMasks || sceneWrites != resolvedWrites) {
+        qsizetype found = -1;
+        for (qsizetype i = 0; keepLists && resolved && i < resolvedLists.size(); ++i)
+            if (resolvedLists[i].animation == animation && resolvedLists[i].enabled == enabled && resolvedLists[i].masks == masks &&
+                resolvedLists[i].writes == sceneWrites) {
+                found = i;
+                break;
+            }
+        if (found >= 0) {
+            resolvedLists.move(found, 0);
+            base = resolvedLists.first().draws;
+        } else {
+            if (!resolveLensDraws(archive, base, error, time, enabled, masks, &resolveCache, sceneWrites))
+                return false;
+            // The state is taken again: this resolve may have met textures the last did not.
+            resolvedLists.prepend({enabled, masks, sceneWrites, base.animated ? lensAnimationState(resolveCache, time) : QList<int>(), base});
+            while (resolvedLists.size() > 64)
+                resolvedLists.removeLast();
+        }
+        resolved = true;
+        resolvedEnabled = enabled;
+        resolvedMasks = masks;
+        resolvedWrites = sceneWrites;
+    }
+    draws = base;
+    resolveMs = clock.nsecsElapsed() / 1e6;
+    applyScriptWrites(scriptState, draws);
+    assigned = 0;
+    const auto apply = [&](const QString &material, QList<GpuPass> &passes) {
+        for (const auto &assignment : std::as_const(options.assignments))
+            for (auto &pass : passes)
+                for (auto &uniform : pass.uniforms)
+                    if (material == assignment.material && uniform.name == assignment.property &&
+                        uniform.values.size() == assignment.values.size()) {
+                        uniform.values = assignment.values;
+                        ++assigned;
+                    }
+    };
+    if (!options.assignments.isEmpty()) {
+        for (auto &effects : draws.postEffects)
+            for (auto &effect : effects)
+                apply(effect.material, effect.passes);
+        for (auto &effects : draws.faceEffects)
+            for (auto &effect : effects)
+                apply(effect.material, effect.passes);
+        for (auto &effects : draws.imageEffects)
+            for (auto &effect : effects)
+                apply(effect.material, effect.passes);
+    }
+    return true;
+}
+
+QStringList GpuLensRenderer::maskKinds() const
+{
+    QStringList kinds;
+    if (draws.hidesHair)
+        kinds.append("hair");
+    for (const auto &step : draws.plan.cameras)
+        if (!step.mask.isEmpty() && !kinds.contains(step.maskKind))
+            kinds.append(step.maskKind);
+    for (const QString &kind : draws.segmentationKinds)
+        if (!kinds.contains(kind))
+            kinds.append(kind);
+    return kinds;
+}
+
+void GpuLensRenderer::tap(QPointF position)
+{
+    const std::lock_guard<std::mutex> lock(tapMutex);
+    if (taps.size() < 16)
+        taps.append(position);
+}
+
+void GpuLensRenderer::resetTracking()
+{
+    tracker.reset();
+}
+
+QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *report, QString &error)
+{
+    GpuLensReport &out = report ? *report : lastReport;
+    out = {};
+    const bool wantLines = report != nullptr;
+    const auto line = [&](const QString &text) {
+        if (wantLines)
+            out.lines.append(text);
+    };
+    if (!prepare(time, error)) {
+        runner.release();
+        return {};
+    }
+    out.assigned = assigned;
+    out.scriptMs = scriptMs;
+    out.resolveMs = resolveMs;
+    QElapsedTimer clock;
+    clock.start();
+    QList<FacePoints> faces;
+    if (trackFaces) {
+        if (options.overrideFaces) {
+            faces = options.faces;
+        } else {
+            faces = tracker.locate(frame, options.trackingWidth);
+        }
+    }
+    out.faces = faces;
+    // What the faces are doing, for scripts that wait for a mouth to open and the like.
+    if (host && trackFaces) {
+        while (faceDetectors.size() < faces.size())
+            faceDetectors.append(FaceEventDetector());
+        for (qsizetype i = 0; i < faceDetectors.size(); ++i) {
+            FaceMeasures measures;
+            if (i < faces.size()) {
+                const QList<QPointF> points(faces[i].begin(), faces[i].begin() + 68);
+                measureLandmarks(points, measures);
+                if (!faceMeshModel.isEmpty()) {
+                    const FaceMeshFit fit = fitFaceMesh(faceMeshModel, faceFitter, points, frame.size(), 368.118 / 360 * frame.height());
+                    const auto weight = [&](const char *name) {
+                        const int index = faceMeshModel.expression(name);
+                        return fit.valid && index >= 0 ? double(fit.weights[size_t(index)]) : -1.0;
+                    };
+                    const auto both = [&](const char *left, const char *right) {
+                        const double a = weight(left), b = weight(right);
+                        return a < 0 || b < 0 ? -1.0 : (a + b) / 2;
+                    };
+                    measures.jawOpen = weight("JawOpen");
+                    measures.browsUp = both("BrowsUpLeft", "BrowsUpRight");
+                    measures.browsDown = both("BrowsDownLeft", "BrowsDownRight");
+                    measures.smile = both("MouthSmileLeft", "MouthSmileRight");
+                    measures.pucker = weight("LipsPucker");
+                }
+            }
+            const QList<QString> events = faceDetectors[i].update(measures);
+            for (const QString &event : events) {
+                faceEventQueue.append({event, int(i)});
+                line(QStringLiteral("face event: %1 (face %2)").arg(event).arg(i));
+            }
+        }
+    }
+    if (!candide.isEmpty()) {
+        QList<CandideFit> fits;
+        for (qsizetype i = 0; i < faces.size(); ++i)
+            fits.append(fitCandide(candide, QList<QPointF>(faces[i].begin(), faces[i].end()), i < headFits.size() ? &headFits[i] : nullptr));
+        headFits = fits;
+    } else {
+        headFits.clear();
+    }
+    out.headFits = headFits;
+    // A point on the face a Head is attached to, in head space: three Candide vertices
+    // weighted, on the model as the fitted expression moves it (so that something
+    // pinned to a lip follows the mouth). SNAPCAM_RIGID_ATTACH=1 keeps the resting model.
+    QHash<int, QList<QVector3D>> expressive;
+    const auto attachPoint = [&](int face, const std::array<int, 3> &vertices, const std::array<float, 3> &weights) {
+        static const bool rigid = qEnvironmentVariableIntValue("SNAPCAM_RIGID_ATTACH");
+        const QList<QVector3D> *model = &candide.vertices;
+        if (!rigid && face >= 0 && face < headFits.size() && headFits[face].valid) {
+            if (!expressive.contains(face)) {
+                // Only the jaw moves the attachment points, and it is set from the landmarks
+                // themselves: the gap between the inner lips, in model units, over what the
+                // unit moves the lower lip. The fit's own weights are not used: its jaw opens
+                // too little (a wide open mouth came out at a fifth of the unit's range), and
+                // its other units move the lips of a smiling face further than the original
+                // does (two Lenses that measure the lips show nothing on the smiling test
+                // portrait in the original).
+                QList<double> weights(headFits[face].animation.size(), 0.0);
+                const CandideFit &fit = headFits[face];
+                for (qsizetype u = 0; u < candide.animation.size() && u < weights.size(); ++u) {
+                    if (!candide.animation[u].name.contains("JawDrop") || fit.scale <= 0 || candide.vertices.size() <= 87)
+                        continue;
+                    double moved = 0;
+                    for (const auto &move : candide.animation[u].moves)
+                        if (move.vertex == 40)
+                            moved = -move.offset.y();
+                    if (moved <= 0)
+                        continue;
+                    const QPointF upper = faces[face][62], lower = faces[face][66];
+                    const double gap = std::hypot(upper.x() - lower.x(), upper.y() - lower.y()) / fit.scale;
+                    const double rest = candide.vertices[87].y() - candide.vertices[40].y();
+                    // The first 0.065 units (6 mm) of gap do not count: lips parted in a smile are
+                    // not an open jaw. Set on captures of two mouth-opening Lenses (57046980893,
+                    // 59100940885), which show nothing on the smiling test portrait in the original.
+                    // SNAPCAM_JAW="deadzone,gain" overrides the two, for fitting them against captures.
+                    static const QStringList jawTrial = qEnvironmentVariable("SNAPCAM_JAW").split(',', Qt::SkipEmptyParts);
+                    const double deadZone = jawTrial.size() == 2 ? jawTrial[0].toDouble() : jawDeadZone;
+                    const double gain = jawTrial.size() == 2 ? jawTrial[1].toDouble() : jawGain;
+                    weights[u] = std::clamp((gap - rest - deadZone) * gain / moved, candide.animation[u].low, candide.animation[u].high);
+                }
+                expressive.insert(face, candide.shaped({}, weights));
+            }
+            model = &expressive[face];
+        }
+        QVector3D point;
+        for (int i = 0; i < 3; ++i)
+            if (vertices[size_t(i)] >= 0 && vertices[size_t(i)] < model->size())
+                point += model->at(vertices[size_t(i)]) * weights[size_t(i)];
+        return point * candideToHeadScale + candideToHeadOffset;
+    };
+    // Where each tracked head is in the world, for scripts that ask (they get it at the next frame).
+    if (host && trackFaces) {
+        for (const LensHeadBinding &binding : std::as_const(draws.heads)) {
+            if (binding.faceIndex < 0 || binding.faceIndex >= faces.size() || (binding.attachment == 2 && candide.isEmpty()) ||
+                (binding.attachment != 0 && binding.attachment != 2))
+                continue;
+            const auto pose = estimateHeadPose(faces[binding.faceIndex], frame.size());
+            if (!pose)
+                continue;
+            QMatrix4x4 head;
+            head.translate(pose->translation);
+            head.rotate(pose->rotation);
+            if (binding.attachment == 2)
+                head.translate(attachPoint(binding.faceIndex, binding.attachVertex, binding.attachWeight));
+            const QMatrix4x4 world = binding.cameraWorld * head;
+            float rotation[9];
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column)
+                    rotation[row * 3 + column] = world(row, column);
+            trackedHeads.insert(binding.object, {world.map(QVector3D(0, 0, 0)), QQuaternion::fromRotationMatrix(QMatrix3x3(rotation))});
+        }
+    }
+    out.trackMs = clock.nsecsElapsed() / 1e6;
+    clock.restart();
+    if (options.liveBodyMask) {
+        const QImage mask = options.liveBodyMask();
+        if (!mask.isNull())
+            options.masks.insert("body", mask);
+        out.maskMs = clock.nsecsElapsed() / 1e6;
+        clock.restart();
+    }
+    if (options.liveHairMask) {
+        const QImage mask = options.liveHairMask();
+        if (!mask.isNull())
+            options.masks.insert("hair", mask);
+    }
+    // A camera masked to the face: no model here marks faces, so the mask is drawn from the tracked
+    // points, white inside the jaw line and a forehead line a little above the brows.
+    if (!options.masks.contains("face") && maskKinds().contains("face")) {
+        QList<QList<QPointF>> outlines;
+        for (const auto &face : std::as_const(faces))
+            if (face.size() >= 68)
+                outlines.append(QList<QPointF>(face.begin(), face.begin() + 68));
+        options.masks.insert("face", faceMaskFromPoints(outlines, frame.size()));
+    }
+    // A Lens that repaints the head bald gets the camera picture with the hair painted over
+    // (hairhide.h): not the original's model, and only when a hair mask is there.
+    QImage bald;
+    if (draws.hidesHair && options.masks.contains("hair")) {
+        QList<QList<QPointF>> heads;
+        for (const auto &face : std::as_const(faces))
+            if (face.size() >= 68)
+                heads.append(QList<QPointF>(face.begin(), face.begin() + 68));
+        bald = hideHair(frame, options.masks.value("hair"), heads);
+        line(QStringLiteral("hair hidden: the Lens's own bald-head model is not run; the hair is painted over (%1 faces)").arg(heads.size()));
+    } else if (draws.hidesHair) {
+        line(QStringLiteral("hair not hidden: the Lens repaints the head bald, and no hair mask was given"));
+    }
+    // Masks for materials that sample one: as given, or the complement of the other of body and
+    // background. Nothing here finds the sky, so that mask is empty (as for a camera masked to it).
+    runner.segmentationMasks.clear();
+    for (const QString &kind : std::as_const(draws.segmentationKinds)) {
+        const QString other = kind == "body" ? "background" : kind == "background" ? "body" : "";
+        QImage mask = options.masks.value(kind);
+        if (mask.isNull() && options.masks.contains(other)) {
+            mask = options.masks.value(other).convertToFormat(QImage::Format_Grayscale8);
+            mask.invertPixels();
+        }
+        if (mask.isNull() && kind == "sky") {
+            mask = QImage(frame.size(), QImage::Format_Grayscale8);
+            mask.fill(Qt::black);
+        }
+        if (!mask.isNull())
+            runner.segmentationMasks.insert(kind, mask.convertToFormat(QImage::Format_Grayscale8));
+    }
+    const LensRenderPlan &plan = draws.plan;
+    // SNAPCAM_FULL_TARGETS=1 draws every render target at the frame's size, as before, for comparing.
+    static const bool fullTargets = qEnvironmentVariableIntValue("SNAPCAM_FULL_TARGETS");
+    if (!runner.beginFrame(bald.isNull() ? frame : bald, plan.targets, error, fullTargets ? QHash<QString, QSize>() : plan.targetSizes)) {
+        runner.release();
+        return {};
+    }
+    // Cameras draw in plan order, each into its own render target. Post effects,
+    // screen quads and (with a face model) face effects are drawn; other visual
+    // types are counted as pending.
+    static const char *const startNames[] = {"keep", "camera", "color", "target", "unsupported"};
+    // Where every scene object is at this time, animations played.
+    // SNAPCAM_REST_POSE=1 leaves animations unplayed, for telling a pose fault from an animation fault.
+    static const bool restPose = qEnvironmentVariableIsSet("SNAPCAM_REST_POSE");
+    // Where scripts have put objects replaces their stored place (a playing animation still wins where it has keys).
+    const auto moved = scriptTransforms(scriptState);
+    for (auto it = moved.cbegin(); it != moved.cend(); ++it) {
+        const int index = draws.rig.byUid.value(it.key(), -1);
+        if (index < 0 || index >= draws.rig.nodes.size())
+            continue;
+        LensRigNode &node = draws.rig.nodes[index];
+        if (it->hasPosition)
+            node.position = it->position;
+        if (it->hasRotation)
+            node.rotation = it->rotation;
+        if (it->hasScale)
+            node.scale = it->scale;
+    }
+    // Animation clips a script drives stand where the script has them.
+    const auto clipStates = scriptClipStates(scriptState);
+    for (LensRigMixer &mixer : draws.rig.mixers) {
+        const auto found = clipStates.constFind(mixer.uid);
+        if (found == clipStates.constEnd())
+            continue;
+        for (LensRigClip &clip : mixer.clips) {
+            const auto state = found->constFind(clip.layer);
+            if (state == found->constEnd())
+                continue;
+            clip.controlled = true;
+            clip.weight = state->weight;
+            clip.playing = state->playing;
+            clip.position = state->position;
+        }
+    }
+    const QList<QMatrix4x4> placed =
+        draws.meshEffects.isEmpty() && draws.insetEffects.isEmpty() ? QList<QMatrix4x4>() : draws.rig.matrices(time, !restPose);
+    const auto placedAt = [&](int node, const QMatrix4x4 &stored) {
+        return node >= 0 && node < placed.size() ? placed[node] : stored;
+    };
+    // How far each of a face's 75 points is from the camera. Points that sit on a Candide vertex take that
+    // vertex's depth under the head pose; the others take it from the nearest such points in the picture.
+    const auto pointDepths = [&](const FacePoints &points, const QQuaternion &rotation, const QVector3D &translation) {
+        std::array<float, 75> depth;
+        depth.fill(-translation.z());
+        QList<std::pair<QPointF, float>> known;
+        if (!candide.isEmpty())
+            for (const auto &pair : candideLandmarks()) {
+                if (pair.vertex >= candide.vertices.size() || pair.landmark >= 75)
+                    continue;
+                const QVector3D inHead = candide.vertices[pair.vertex] * candideToHeadScale + candideToHeadOffset;
+                depth[pair.landmark] = -(rotation.rotatedVector(inHead) + translation).z();
+                known.append({points[pair.landmark], depth[pair.landmark]});
+            }
+        if (!known.isEmpty()) {
+            QList<bool> paired(75, false);
+            for (const auto &pair : candideLandmarks())
+                if (pair.landmark < 75)
+                    paired[pair.landmark] = true;
+            for (int i = 0; i < 75; ++i) {
+                if (paired[i])
+                    continue;
+                double total = 0, sum = 0;
+                for (const auto &entry : std::as_const(known)) {
+                    const QPointF apart = entry.first - points[i];
+                    const double weight = 1 / (apart.x() * apart.x() + apart.y() * apart.y() + 1);
+                    total += weight;
+                    sum += weight * entry.second;
+                }
+                depth[i] = float(sum / total);
+            }
+        }
+        return depth;
+    };
+    // The same on average: the face's distance, which is nearer than the head's middle.
+    const auto faceDistance = [&](const FacePoints &points, const QQuaternion &rotation, const QVector3D &translation) {
+        float sum = 0;
+        for (float value : pointDepths(points, rotation, translation))
+            sum += value / 75;
+        return sum;
+    };
+    // An effect's matrix with the turn of a LookAt on its object or above it. `base` takes the
+    // stored space (a head's, or the world) to the world.
+    const auto looked = [&](const LensMeshEffect &effect, const QMatrix4x4 &base, const QMatrix4x4 &own) {
+        if (!effect.look.on)
+            return base * own;
+        const QMatrix4x4 turner = placedAt(effect.look.node, effect.look.stored);
+        return lookAtTurned(effect.look, base * turner, placedAt(effect.look.targetNode, effect.look.target)) * turner.inverted() * own;
+    };
+    QMap<QString, int> pending;
+    for (const auto &step : plan.cameras) {
+        line(QStringLiteral("camera: order %1 \"%2\" target %3%4, %5")
+                 .arg(step.renderOrder)
+                 .arg(step.object, step.target, step.target == plan.output ? " (output)" : "",
+                      step.startsTarget ? startNames[int(step.start.kind)] : "continues"));
+        QString reason;
+        runner.setSecondOutput({});
+        if (!runner.selectTarget(step.target, step.startsTarget ? &step.start : nullptr, reason))
+            line("start skipped: " + reason);
+        if (!step.second.isEmpty()) {
+            runner.setSecondOutput(step.second, step.secondClears ? &step.secondColor : nullptr);
+            line(QStringLiteral("camera second output: \"%1\" also writes target %2").arg(step.object, step.second));
+        }
+        // A camera starts with an empty depth buffer.
+        runner.clearDepth();
+        // A masked camera needs a segmentation image. A body mask also serves as
+        // the complement of a background mask, and the reverse.
+        QImage maskImage;
+        bool maskInverted = false;
+        if (!step.mask.isEmpty()) {
+            const QString other = step.maskKind == "body" ? "background" : step.maskKind == "background" ? "body" : "";
+            if (options.masks.contains(step.maskKind)) {
+                maskImage = options.masks.value(step.maskKind);
+            } else if (options.masks.contains(other)) {
+                maskImage = options.masks.value(other);
+                maskInverted = true;
+            }
+            // Nothing here finds the sky. A webcam picture rarely has any, so a camera masked to the sky
+            // draws nothing: unmasked it would cover the whole picture (Lens 49649510875, whose original
+            // shows the wearer untouched).
+            if (maskImage.isNull() && step.maskKind == "sky") {
+                maskImage = QImage(frame.size(), QImage::Format_Grayscale8);
+                maskImage.fill(Qt::black);
+            }
+            if (maskImage.isNull() || !runner.beginMask(reason)) {
+                maskImage = {};
+                out.maskSkipped = true;
+                line(QStringLiteral("camera mask skipped: \"%1\" needs a %2 mask; drawn unmasked").arg(step.object, step.maskKind));
+            } else {
+                line(QStringLiteral("camera mask: \"%1\" %2%3")
+                         .arg(step.object, step.maskKind, maskInverted ? " (from the complement)" : ""));
+            }
+        }
+        // 3D meshes that share a render order: the ones that do not blend go
+        // first, so they are in the depth buffer before anything see-through
+        // is drawn. A head occluder hides the arms of glasses this way,
+        // whichever comes first in the scene.
+        QList<LensVisual> ordered = step.visuals;
+        bool liquified = false;
+        QHash<int, FaceMeshFit> faceMeshFits; // by face, for this frame
+        const auto blends = [&](const LensVisual &visual) {
+            for (const auto &effect : draws.meshEffects.value(visual.component))
+                for (const auto &pass : effect.passes)
+                    if (pass.blendMode != 6 && pass.blendMode != 8) // neither off nor alpha test
+                        return true;
+            return false;
+        };
+        for (qsizetype first = 0; first < ordered.size();) {
+            qsizetype last = first;
+            while (last < ordered.size() && draws.meshEffects.contains(ordered[last].component) &&
+                   ordered[last].renderOrder == ordered[first].renderOrder)
+                ++last;
+            if (last > first + 1) {
+                std::stable_partition(ordered.begin() + first, ordered.begin() + last,
+                                      [&](const LensVisual &visual) { return !blends(visual); });
+                // And before those, what writes no colour at all: an occluder only
+                // hides what is drawn after it (the face mesh over eyeballs, seen on
+                // Lens 53298900875, where the eyeballs come first in the scene).
+                // SNAPCAM_SCENE_ORDER=1 leaves occluders where the scene has them, for comparing.
+                static const bool sceneOrder = qEnvironmentVariableIntValue("SNAPCAM_SCENE_ORDER");
+                std::stable_partition(ordered.begin() + first, ordered.begin() + last, [&](const LensVisual &visual) {
+                    if (sceneOrder)
+                        return false;
+                    // A visual with several materials goes first when any of them is one.
+                    for (const auto &effect : draws.meshEffects.value(visual.component)) {
+                        bool colourless = !effect.passes.isEmpty();
+                        for (const auto &pass : effect.passes)
+                            colourless = colourless && !pass.colorMask[0] && !pass.colorMask[1] && !pass.colorMask[2];
+                        if (colourless)
+                            return true;
+                    }
+                    return false;
+                });
+            }
+            first = std::max(last, first + 1);
+        }
+        for (const auto &visual : std::as_const(ordered)) {
+            // For finding which effect is at fault: SNAPCAM_SKIP_VISUAL=<object name> leaves that object's visuals out.
+            static const QString left = qEnvironmentVariable("SNAPCAM_SKIP_VISUAL");
+            if (!left.isEmpty() && visual.object == left) {
+                line(QStringLiteral("left out on request: %1").arg(visual.object));
+                continue;
+            }
+            // Under an object that follows a tracked body: hidden while no body is tracked, which
+            // here is always. (The original shows nothing of these on a desktop camera either.)
+            if (draws.underBodyTracking.contains(visual.component)) {
+                line(QStringLiteral("left out: %1 (%2) is under body or hand tracking, and none is tracked").arg(visual.object, visual.type));
+                continue;
+            }
+            if (trackFaces && draws.faceEffects.contains(visual.component)) {
+                for (const auto &effect : draws.faceEffects.value(visual.component)) {
+                    reason = effect.problem;
+                    const GpuMesh mesh =
+                        faceMesh(effect, faces, effect.drawMouth ? mouthTriangles : faceTriangles, frame.size());
+                    if (reason.isEmpty() && mesh.indices.isEmpty()) {
+                        ++out.faceAbsent; // no tracked face with this index in the frame
+                        continue;
+                    }
+                    if (reason.isEmpty() && runner.drawMesh(effect.passes, mesh, time, reason)) {
+                        ++out.faceDrawn;
+                        line(QStringLiteral("face drawn: order %1 %2 %3").arg(effect.renderOrder).arg(effect.type.mid(10), effect.material));
+                        continue;
+                    }
+                    ++out.faceSkipped;
+                    line(QStringLiteral("face skipped: order %1 %2 %3: %4")
+                             .arg(effect.renderOrder)
+                             .arg(effect.type.mid(10), effect.material, reason));
+                }
+                continue;
+            }
+            if (draws.imageEffects.contains(visual.component)) {
+                for (const auto &effect : draws.imageEffects.value(visual.component)) {
+                    reason = effect.problem;
+                    // A picture with a lit material is lit like anything else in the scene: flat on the screen,
+                    // facing the viewer. Drawn as a plain picture it has no lights and comes out black
+                    // (Lens 28788907228 shows the camera picture four times through one).
+                    const bool lit = std::any_of(effect.passes.cbegin(), effect.passes.cend(), [](const GpuPass &pass) {
+                        return std::any_of(pass.defines.cbegin(), pass.defines.cend(), [](const auto &define) { return define.first == "ENABLE_LIGHTING"; });
+                    });
+                    if (reason.isEmpty() && lit) {
+                        const GpuMesh flat = imageMesh(effect, frame.size());
+                        GpuMesh3D solid;
+                        for (qsizetype v = 0; v * 2 + 1 < flat.positions.size(); ++v) {
+                            const float u0 = v * 2 + 1 < flat.texture0.size() ? flat.texture0[v * 2] : 0, v0 = v * 2 + 1 < flat.texture0.size() ? flat.texture0[v * 2 + 1] : 0;
+                            const float u1 = v * 2 + 1 < flat.texture1.size() ? flat.texture1[v * 2] : u0, v1 = v * 2 + 1 < flat.texture1.size() ? flat.texture1[v * 2 + 1] : v0;
+                            solid.vertices << flat.positions[v * 2] << flat.positions[v * 2 + 1] << 0 << 1 << 0 << 0 << 1 << 1 << 0 << 0 << 1 << u0 << v0 << u1 << v1;
+                        }
+                        solid.indices = flat.indices;
+                        GpuScene3D scene; // no camera: the picture's corners are already where they go on the screen
+                        scene.cameraPosition = QVector3D(0, 0, 1000);
+                        scene.directional = draws.lights.directional;
+                        scene.points = draws.lights.points;
+                        scene.ambient = draws.lights.ambient;
+                        scene.hasEnvironment = draws.lights.hasEnvironment;
+                        scene.envDiffuse = draws.lights.envDiffuse;
+                        scene.envSpecular = draws.lights.envSpecular;
+                        scene.envExposure = draws.lights.envExposure;
+                        scene.envRotation = draws.lights.envRotation;
+                        if (!solid.indices.isEmpty() && runner.drawMesh3D(effect.passes, solid, scene, time, reason)) {
+                            ++out.imageDrawn;
+                            line(QStringLiteral("image drawn: order %1 %2 (lit)").arg(effect.renderOrder).arg(effect.material));
+                            continue;
+                        }
+                    }
+                    if (reason.isEmpty() && runner.drawMesh(effect.passes, imageMesh(effect, frame.size()), time, reason)) {
+                        ++out.imageDrawn;
+                        line(QStringLiteral("image drawn: order %1 %2").arg(effect.renderOrder).arg(effect.material));
+                        continue;
+                    }
+                    // The picture of the Lens's bald-head model: the hair is already painted over
+                    // in the camera picture (hairhide.h), so nothing is missing where it would go.
+                    if (!bald.isNull() && reason.contains("ProxyTextureProvider") && effect.material.contains("bald", Qt::CaseInsensitive)) {
+                        line(QStringLiteral("image left out: order %1 %2: it shows the Lens's bald-head model, which the engine's own hair hiding stands in for")
+                                 .arg(effect.renderOrder)
+                                 .arg(effect.material));
+                        continue;
+                    }
+                    ++out.imageSkipped;
+                    line(QStringLiteral("image skipped: order %1 %2: %3").arg(effect.renderOrder).arg(effect.material, reason));
+                }
+                continue;
+            }
+            if (draws.meshEffects.contains(visual.component)) {
+                for (const auto &effect : draws.meshEffects.value(visual.component)) {
+                    reason = effect.problem;
+                    GpuScene3D scene;
+                    GpuMesh3D faceGeometry; // the stand-in for the tracked face, when the effect draws on it
+                    const char *faceSource = nullptr; // which mesh that is, for the log
+                    if (reason.isEmpty() && effect.trackedFace) {
+                        if (!trackFaces) {
+                            reason = QStringLiteral("The tracked face as a mesh needs face tracking.");
+                        } else if (effect.trackedFaceIndex < 0 || effect.trackedFaceIndex >= faces.size()) {
+                            ++out.faceAbsent;
+                            continue;
+                        } else if (const auto pose = estimateHeadPose(faces[effect.trackedFaceIndex], frame.size()); !pose) {
+                            reason = QStringLiteral("No head pose.");
+                        } else if (faceMeshModel.isEmpty() && !effect.faceSkin &&
+                                   (denseFace.eyes.points.isEmpty() || tracker.meshPoints().size() != faces.size())) {
+                            reason = QStringLiteral("Its mesh is the tracked eyes or mouth without the face, which needs the face mesh files from the bundle.");
+                        } else {
+                            const FacePoints &points = faces[effect.trackedFaceIndex];
+                            if (!faceMeshModel.isEmpty()) {
+                                // The original's mesh, fitted by its own network: once a face a frame.
+                                if (!faceMeshFits.contains(effect.trackedFaceIndex))
+                                    faceMeshFits.insert(effect.trackedFaceIndex,
+                                                        fitFaceMesh(faceMeshModel, faceFitter, QList<QPointF>(points.begin(), points.begin() + 68),
+                                                                    frame.size(), pose->focal));
+                                faceGeometry = fittedFaceMesh(faceMeshModel, faceMeshFits[effect.trackedFaceIndex], effect.faceSkin, effect.faceEyes,
+                                                              effect.faceEyeCorners, effect.faceMouth);
+                                faceSource = "the original's face mesh";
+                            }
+                            // Without those files: a stand-in from the tracked points.
+                            // How far each point is from the camera. Points that sit on a
+                            // Candide vertex take that vertex's depth under the head pose;
+                            // the others take it from the nearest such points in the picture.
+                            const std::array<float, 75> depth = pointDepths(points, pose->rotation, pose->translation);
+                            // SNAPCAM_FACE_LAYOUT="scaleU,scaleV,shiftU,shiftV" overrides the layout, for fitting it.
+                            static const FaceLayout layout = [] {
+                                FaceLayout tuned = faceMeshLayout;
+                                const QStringList parts = qEnvironmentVariable("SNAPCAM_FACE_LAYOUT").split(',', Qt::SkipEmptyParts);
+                                if (parts.size() == 4)
+                                    tuned = {parts[0].toFloat(), parts[1].toFloat(), parts[2].toFloat(), parts[3].toFloat()};
+                                return tuned;
+                            }();
+                            if (faceMeshModel.isEmpty()) {
+                                // SNAPCAM_DENSE_FLIP=1 turns the layout the other way up, for checking it.
+                                static const bool denseFlip = qEnvironmentVariableIntValue("SNAPCAM_DENSE_FLIP");
+                                const QList<QList<QPointF>> dense = denseFace.isEmpty() ? QList<QList<QPointF>>() : tracker.meshPoints();
+                                if (dense.size() == faces.size() && effect.trackedFaceIndex < dense.size() && dense[effect.trackedFaceIndex].size() >= 468)
+                                {
+                                    // The face stands in front of the head's middle: its distance is the 75 points' own, on average.
+                                    const float faceDepth = faceDistance(points, pose->rotation, pose->translation);
+                                    faceGeometry = denseFaceGeometry(denseFace, dense[effect.trackedFaceIndex], frame.size(), pose->focal, pose->rotation,
+                                                                     faceDepth, denseFlip, effect.faceEyes, effect.faceMouth, effect.faceEyeCorners, effect.faceSkin);
+                                }
+                                faceSource = faceGeometry.indices.isEmpty() ? "a stand-in from 75 points" : "the tracker's own mesh";
+                                if (faceGeometry.indices.isEmpty() && !effect.faceSkin)
+                                    reason = QStringLiteral("Its mesh is the tracked eyes or mouth without the face, which the tracker's mesh could not give.");
+                                else if (faceGeometry.indices.isEmpty())
+                                    faceGeometry = trackedFaceMesh(points, depth, frame.size(), pose->focal,
+                                                                   effect.faceMouth ? mouthTriangles : faceTriangles, effect.faceEyes, layout);
+                            }
+                            // The mesh is in the tracking camera's space, which is the camera it hangs under.
+                            const QMatrix4x4 cameraWorld = draws.cameras.contains(step.component) ? draws.cameras[step.component].world
+                                                                                                    : effect.cameraWorld;
+                            scene.model = cameraWorld;
+                            scene.view = cameraWorld.inverted();
+                            scene.cameraPosition = cameraWorld.map(QVector3D(0, 0, 0));
+                            scene.projection.perspective(deviceFieldOfView, float(frame.width()) / frame.height(), scene.nearPlane,
+                                                         scene.farPlane);
+                        }
+                    } else if (reason.isEmpty() && effect.headFace < 0) {
+                        // An object placed in the scene, seen by this step's camera.
+                        if (!draws.cameras.contains(step.component)) {
+                            reason = QStringLiteral("The camera drawing it has no 3D view.");
+                        } else if (draws.cameras[step.component].mover == "DeviceTracking" ||
+                                   draws.cameras[step.component].mover == "WorldTracking") {
+                            // A camera that follows the device or the room. A desktop camera has
+                            // neither, and the original then shows nothing of what such a camera
+                            // sees (twelve Lenses captured: all nearer the original without these
+                            // objects than with them drawn from a camera standing still). So this
+                            // is left out and is not a skip.
+                            line(QStringLiteral("mesh left out: order %1 %2 (%3): its camera follows %4, which a desktop camera has not")
+                                     .arg(effect.renderOrder)
+                                     .arg(effect.material, effect.object, draws.cameras[step.component].mover));
+                            continue;
+                        } else if (!draws.cameras[step.component].mover.isEmpty()) {
+                            reason = QStringLiteral("Its camera is placed by %1, which is not supported.").arg(draws.cameras[step.component].mover);
+                        } else {
+                            const LensCamera3D &camera = draws.cameras[step.component];
+                            // A skinned mesh is already where its bones put it.
+                            scene.model = effect.skin ? QMatrix4x4() : looked(effect, QMatrix4x4(), placedAt(effect.node, effect.world));
+                            scene.view = camera.world.inverted();
+                            scene.cameraPosition = camera.world.map(QVector3D(0, 0, 0));
+                            scene.nearPlane = camera.nearPlane;
+                            scene.farPlane = camera.farPlane;
+                            const float aspect = float(frame.width()) / frame.height();
+                            if (camera.orthographic) {
+                                scene.projection.ortho(-camera.size * aspect / 2, camera.size * aspect / 2, -camera.size / 2,
+                                                       camera.size / 2, camera.nearPlane, camera.farPlane);
+                            } else {
+                                // A camera tied to the device takes the tracking camera's lens, the
+                                // one head-bound objects are drawn with; otherwise its own field of view.
+                                const float fov = camera.deviceProperty != 0 ? deviceFieldOfView : camera.fov;
+                                scene.projection.perspective(fov, aspect, camera.nearPlane, camera.farPlane);
+                            }
+                        }
+                    } else if (reason.isEmpty() && !trackFaces) {
+                        reason = QStringLiteral("Head-bound meshes need face tracking.");
+                    } else if (reason.isEmpty()) {
+                        if (effect.headFace >= faces.size()) {
+                            ++out.faceAbsent;
+                            continue;
+                        }
+                        std::optional<HeadPose> pose;
+                        // SNAPCAM_HEAD_CANDIDE=1 takes the rotation from the Candide fit instead
+                        // of four landmarks. An experiment: it places things no better so far.
+                        static const bool fromCandide = qEnvironmentVariableIsSet("SNAPCAM_HEAD_CANDIDE");
+                        if (fromCandide && effect.headFace < headFits.size() && headFits[effect.headFace].valid) {
+                            // The fit's rotation, turned by headPitchOffset.
+                            const CandideFit &fit = headFits[effect.headFace];
+                            float values[9];
+                            for (int row = 0; row < 3; ++row)
+                                for (int column = 0; column < 3; ++column)
+                                    values[row * 3 + column] = float(fit.rotation[row][column]);
+                            static const float tuned = qEnvironmentVariableIsSet("SNAPCAM_HEAD_PITCH")
+                                                           ? qEnvironmentVariable("SNAPCAM_HEAD_PITCH").toFloat()
+                                                           : headPitchOffset;
+                            pose = headPoseWithRotation(faces[effect.headFace], frame.size(),
+                                                        QQuaternion::fromRotationMatrix(QMatrix3x3(values)) *
+                                                            QQuaternion::fromAxisAndAngle(1, 0, 0, tuned));
+                        } else {
+                            pose = estimateHeadPose(faces[effect.headFace], frame.size());
+                        }
+                        // SNAPCAM_HEAD_CANDIDE=3 keeps the four-point rotation and places the head by the
+                        // resting Candide model on the landmarks named in SNAPCAM_HEAD_POINTS ("0-16,27-35":
+                        // landmark numbers; all of the model's when unset), in perspective. An experiment,
+                        // off by default: measured against the original's pose it lands nearer on the
+                        // screen for two of three frames but too close in depth (lens-engine.md, "Where
+                        // the original puts a head").
+                        static const bool placeByModel = qEnvironmentVariable("SNAPCAM_HEAD_CANDIDE") == "3";
+                        if (placeByModel)
+                            pose = estimateHeadPose(faces[effect.headFace], frame.size());
+                        if (placeByModel && pose && !candide.isEmpty()) {
+                            static const QList<bool> wanted = [] {
+                                QList<bool> list(68, qEnvironmentVariableIsEmpty("SNAPCAM_HEAD_POINTS"));
+                                for (const QString &part : qEnvironmentVariable("SNAPCAM_HEAD_POINTS").split(',', Qt::SkipEmptyParts)) {
+                                    const int first = part.section('-', 0, 0).toInt(), last = part.section('-', -1).toInt();
+                                    for (int i = std::max(0, first); i <= std::min(67, last); ++i)
+                                        list[i] = true;
+                                }
+                                return list;
+                            }();
+                            // Least squares for the translation: t.xy + ray * t.z = -(p.xy + ray * p.z) per landmark.
+                            double a[3][3] = {}, b[3] = {};
+                            int used = 0;
+                            for (const auto &pair : candideLandmarks()) {
+                                if (pair.landmark >= 68 || !wanted[pair.landmark] || pair.vertex >= candide.vertices.size())
+                                    continue;
+                                const QVector3D p = pose->rotation.rotatedVector(candide.vertices[pair.vertex] * candideToHeadScale + candideToHeadOffset);
+                                const QPointF pixel = (QPointF(faces[effect.headFace][pair.landmark]) - pose->center) / pose->focal;
+                                const double ray[2] = {pixel.x(), -pixel.y()};
+                                for (int axis = 0; axis < 2; ++axis) {
+                                    double row[3] = {axis == 0 ? 1.0 : 0.0, axis == 1 ? 1.0 : 0.0, ray[axis]};
+                                    const double right = -(p[axis] + ray[axis] * p.z());
+                                    for (int i = 0; i < 3; ++i) {
+                                        b[i] += row[i] * right;
+                                        for (int j = 0; j < 3; ++j)
+                                            a[i][j] += row[i] * row[j];
+                                    }
+                                }
+                                ++used;
+                            }
+                            const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                                               a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+                            if (used >= 3 && std::abs(det) > 1e-12) {
+                                const auto solve = [&](int column) {
+                                    double m[3][3];
+                                    for (int i = 0; i < 3; ++i)
+                                        for (int j = 0; j < 3; ++j)
+                                            m[i][j] = j == column ? b[i] : a[i][j];
+                                    return (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                                            m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])) / det;
+                                };
+                                pose->translation = QVector3D(float(solve(0)), float(solve(1)), float(solve(2)));
+                            }
+                        }
+                        if (!pose) {
+                            reason = QStringLiteral("No head pose.");
+                        } else {
+                            // The head in the camera's space, the camera in the world.
+                            QMatrix4x4 head;
+                            head.translate(pose->translation);
+                            head.rotate(pose->rotation);
+                            // SNAPCAM_HEAD_LIFT moves every head-bound object along the head's own y, for
+                            // measuring whether the tracked head sits where the original's does.
+                            static const float headLift = qEnvironmentVariable("SNAPCAM_HEAD_LIFT", "0").toFloat();
+                            if (headLift != 0)
+                                head.translate(0, headLift, 0);
+                            // A Head attached to a point on the face: its origin moves there.
+                            if (effect.attachment == 2) {
+                                if (candide.isEmpty()) {
+                                    reason = QStringLiteral("A face attachment point needs the Candide model from the bundle.");
+                                } else {
+                                    head.translate(attachPoint(effect.headFace, effect.attachVertex, effect.attachWeight));
+                                }
+                            } else if (effect.attachment == 4 || effect.attachment == 5) {
+                                // An eyeball: its middle in the fitted face mesh's head space. 4 is the eye on
+                                // the left of the picture (the person's right). It keeps the head's
+                                // direction: the client also turns it with the gaze, which is not tracked here.
+                                if (!eyeballs.valid) {
+                                    // Without the original's face mesh files: the eyeball's depth is taken from where
+                                    // the fitted mesh put it on the test portrait, in the tracked head's space
+                                    // (3.2 to the side, 9.4 up, 6.1 forward), and its place across the picture from
+                                    // the middle of the tracked eyelid points.
+                                    const FacePoints &points = faces[effect.headFace];
+                                    // With the tracker's own mesh: the eyeball as that mesh has it, behind the eye's ring of points.
+                                    const QList<QList<QPointF>> dense = denseFace.isEmpty() ? QList<QList<QPointF>>() : tracker.meshPoints();
+                                    if (dense.size() == faces.size() && effect.headFace < dense.size() && dense[effect.headFace].size() >= 468) {
+                                        const QVector3D at = denseEyeballCentre(denseFace, dense[effect.headFace], frame.size(), pose->focal, pose->rotation,
+                                                                                faceDistance(points, pose->rotation, pose->translation), effect.attachment == 4);
+                                        head.setToIdentity();
+                                        head.translate(at);
+                                        head.rotate(pose->rotation);
+                                    } else {
+                                    const int first = effect.attachment == 4 ? 36 : 42;
+                                    QPointF centre;
+                                    for (int i = 0; i < 6; ++i)
+                                        centre += points[size_t(first + i)] / 6;
+                                    QVector3D at = head.map(QVector3D(effect.attachment == 4 ? -3.18f : 3.18f, 9.36f, 6.12f));
+                                    if (at.z() < 0) {
+                                        at.setX(float((centre.x() - frame.width() / 2.0) * -at.z() / pose->focal));
+                                        at.setY(float(-(centre.y() - frame.height() / 2.0) * -at.z() / pose->focal));
+                                    }
+                                    head.setToIdentity();
+                                    head.translate(at);
+                                    head.rotate(pose->rotation);
+                                    }
+                                } else {
+                                    if (!faceMeshFits.contains(effect.headFace))
+                                        faceMeshFits.insert(effect.headFace,
+                                                            fitFaceMesh(faceMeshModel, faceFitter,
+                                                                        QList<QPointF>(faces[effect.headFace].begin(), faces[effect.headFace].begin() + 68),
+                                                                        frame.size(), pose->focal));
+                                    const FaceMeshFit &fit = faceMeshFits[effect.headFace];
+                                    if (!fit.valid) {
+                                        reason = QStringLiteral("The face mesh could not be fitted.");
+                                    } else {
+                                        QVector3D left, right;
+                                        eyeballs.forFace(fit, faceMeshModel.expressions, left, right);
+                                        head = fit.headToCamera;
+                                        head.translate(effect.attachment == 4 ? right : left);
+                                    }
+                                }
+                            }
+                            scene.model = effect.skin ? effect.cameraWorld * head : looked(effect, effect.cameraWorld * head, placedAt(effect.node, effect.toHead));
+                            scene.view = effect.cameraWorld.inverted();
+                            scene.cameraPosition = effect.cameraWorld.map(QVector3D(0, 0, 0));
+                            // The tracking camera's lens: its focal length in pixels gives the field of view.
+                            const float fov = float(2 * qRadiansToDegrees(std::atan(frame.height() / (2 * pose->focal))));
+                            scene.projection.perspective(fov, float(frame.width()) / frame.height(), scene.nearPlane, scene.farPlane);
+                        }
+                    }
+                    if (reason.isEmpty()) {
+                        scene.space = effect.space;
+                        scene.directional = draws.lights.directional;
+                        scene.points = draws.lights.points;
+                        scene.ambient = draws.lights.ambient;
+                        scene.hasEnvironment = draws.lights.hasEnvironment;
+                        scene.envDiffuse = draws.lights.envDiffuse;
+                        scene.envSpecular = draws.lights.envSpecular;
+                        scene.envExposure = draws.lights.envExposure;
+                        scene.envRotation = draws.lights.envRotation;
+                        bool drawn = false;
+                        if (effect.trackedFace) {
+                            drawn = runner.drawMesh3D(effect.passes, faceGeometry, scene, time, reason);
+                        } else if (effect.skin) {
+                            QList<QMatrix4x4> bones;
+                            for (qsizetype bone = 0; bone < effect.boneNodes.size(); ++bone) {
+                                const int node = effect.boneNodes[bone];
+                                // A bone with no object: its part of the mesh stays as made, under the visual's own object.
+                                if (node < 0 && bone < effect.skin->inverseBind.size())
+                                    bones.append(placedAt(effect.node, effect.headFace >= 0 ? effect.toHead : effect.world) *
+                                                 effect.skin->inverseBind[bone].inverted());
+                                else
+                                    bones.append(placedAt(node, QMatrix4x4()));
+                            }
+                            drawn = runner.drawMesh3D(effect.passes, skinLensMesh(*effect.mesh, *effect.skin, bones), scene, time, reason);
+                        } else {
+                            drawn = runner.drawMesh3D(effect.passes, *effect.mesh, scene, time, reason);
+                        }
+                        if (drawn) {
+                            ++out.meshDrawn;
+                            line(QStringLiteral("mesh drawn: order %1 %2 (%3)%4")
+                                     .arg(effect.renderOrder)
+                                     .arg(effect.material, effect.object,
+                                          faceSource ? QStringLiteral(", on the tracked face: %1").arg(faceSource) : QString()));
+                            continue;
+                        }
+                    }
+                    ++out.meshSkipped;
+                    line(QStringLiteral("mesh skipped: order %1 %2 (%3): %4")
+                             .arg(effect.renderOrder)
+                             .arg(effect.material, effect.object, reason));
+                }
+                continue;
+            }
+            if (trackFaces && draws.stretchEffects.contains(visual.component)) {
+                const LensStretchEffect &effect = draws.stretchEffects[visual.component];
+                reason = effect.problem;
+                if (reason.isEmpty() && candide.isEmpty())
+                    reason = QStringLiteral("Face stretch needs the Candide model from the bundle.");
+                if (reason.isEmpty() && (effect.faceIndex < 0 || effect.faceIndex >= headFits.size() || !headFits[effect.faceIndex].valid)) {
+                    ++out.faceAbsent;
+                    continue;
+                }
+                if (reason.isEmpty()) {
+                    // Each vertex's move in the picture: the model's units through the fitted pose.
+                    const CandideFit &fit = headFits[effect.faceIndex];
+                    QList<QPointF> moves;
+                    // The features at the weights scripts gave them, where they gave any.
+                    const QList<QPointF> stored = effect.weighted(scriptStretchWeights(scriptState).value(effect.component));
+                    for (qsizetype i = 0; i < stored.size() && i < fit.vertices.size(); ++i)
+                        moves.append(fit.project(QVector3D(float(stored[i].x()), float(stored[i].y()), 0)) - fit.translation);
+                    static const StretchSettings settings = [] {
+                        StretchSettings tuned;
+                        // For fitting against captures of the original: "sigma,floor,gain".
+                        const QStringList parts = qEnvironmentVariable("SNAPCAM_STRETCH").split(',', Qt::SkipEmptyParts);
+                        if (parts.size() == 3) {
+                            tuned.sigma = parts[0].toDouble();
+                            tuned.floor = parts[1].toDouble();
+                            tuned.gain = parts[2].toDouble();
+                        }
+                        return tuned;
+                    }();
+                    QList<QPointF> shifts;
+                    // The model's eyes are 0.627 units apart (outer and inner corners averaged).
+                    addStretch(shifts, fit.vertices.mid(0, moves.size()), moves, fit.scale * 0.627, frame.size(), settings);
+                    if (runner.warpGrid(stretchVertices(shifts, frame.size(), settings), settings.columns, settings.rows, reason)) {
+                        ++out.stretchDrawn;
+                        line(QStringLiteral("stretch drawn: order %1 %2").arg(effect.renderOrder).arg(effect.object));
+                        continue;
+                    }
+                }
+                ++out.stretchSkipped;
+                line(QStringLiteral("stretch skipped: order %1 %2: %3").arg(effect.renderOrder).arg(effect.object, reason));
+                continue;
+            }
+            if (trackFaces && draws.eyeColorEffects.contains(visual.component)) {
+                for (const auto &effect : draws.eyeColorEffects.value(visual.component)) {
+                    reason = effect.problem;
+                    if (reason.isEmpty() && (effect.faceIndex < 0 || effect.faceIndex >= faces.size())) {
+                        ++out.faceAbsent;
+                        continue;
+                    }
+                    // Without the original's face mesh files the iris is placed from the tracked eyelid points
+                    // alone: at their middle, a fifth of the eye's width in radius (an iris is about 12 mm
+                    // across, an eye opening about 29).
+                    if (reason.isEmpty() && !eyeballs.valid) {
+                        const FacePoints &points = faces[effect.faceIndex];
+                        bool drawn = false;
+                        for (int eye = 0; eye < 2; ++eye) {
+                            if (effect.eyeIndex != 2 && effect.eyeIndex != eye)
+                                continue;
+                            std::array<QPointF, 6> lids;
+                            QPointF centre;
+                            for (int i = 0; i < 6; ++i) {
+                                lids[size_t(i)] = points[size_t((eye == 0 ? 36 : 42) + i)];
+                                centre += lids[size_t(i)] / 6;
+                            }
+                            const QPointF across = lids[3] - lids[0];
+                            const double radius = 0.2 * std::hypot(across.x(), across.y());
+                            const GpuMesh mesh = irisMesh(centre, radius, effect.inner, effect.outer, lids, frame.size());
+                            if (!mesh.indices.isEmpty() && runner.drawMesh(effect.passes, mesh, time, reason))
+                                drawn = true;
+                        }
+                        if (drawn) {
+                            line(QStringLiteral("eye colour drawn: order %1 %2 (placed from the eyelid points)").arg(effect.renderOrder).arg(effect.material));
+                            continue;
+                        }
+                        if (reason.isEmpty())
+                            reason = QStringLiteral("The eyes could not be placed.");
+                        line(QStringLiteral("eye colour skipped: order %1 %2: %3").arg(effect.renderOrder).arg(effect.material, reason));
+                        continue;
+                    }
+                    const auto pose = reason.isEmpty() ? estimateHeadPose(faces[effect.faceIndex], frame.size()) : std::nullopt;
+                    if (reason.isEmpty() && !pose)
+                        reason = QStringLiteral("No head pose.");
+                    if (reason.isEmpty()) {
+                        const FacePoints &points = faces[effect.faceIndex];
+                        if (!faceMeshFits.contains(effect.faceIndex))
+                            faceMeshFits.insert(effect.faceIndex, fitFaceMesh(faceMeshModel, faceFitter, QList<QPointF>(points.begin(), points.begin() + 68),
+                                                                              frame.size(), pose->focal));
+                        const FaceMeshFit &fit = faceMeshFits[effect.faceIndex];
+                        bool drawn = false;
+                        // The iris is taken to sit at the front of the eyeball, looking straight
+                        // out of the head: the client follows the pupil, which is not tracked here.
+                        for (int eye = 0; fit.valid && eye < 2; ++eye) {
+                            if (effect.eyeIndex != 2 && effect.eyeIndex != eye)
+                                continue;
+                            // Eye 0 is the one on the left of the picture: the person's right.
+                            QVector3D left, right;
+                            eyeballs.forFace(fit, faceMeshModel.expressions, left, right);
+                            const QVector3D middle = eye == 0 ? right : left;
+                            const QVector3D front = fit.headToCamera.map(middle + QVector3D(0, 0, eyeballRadius));
+                            if (front.z() >= 0)
+                                continue;
+                            const QPointF centre(frame.width() / 2.0 + pose->focal * front.x() / -front.z(),
+                                                 frame.height() / 2.0 - pose->focal * front.y() / -front.z());
+                            const double scale = fit.headToCamera.mapVector(QVector3D(1, 0, 0)).length();
+                            const double radius = pose->focal * irisRadius * scale / -front.z();
+                            std::array<QPointF, 6> lids;
+                            for (int i = 0; i < 6; ++i)
+                                lids[size_t(i)] = points[size_t((eye == 0 ? 36 : 42) + i)];
+                            const GpuMesh mesh = irisMesh(centre, radius, effect.inner, effect.outer, lids, frame.size());
+                            if (!mesh.indices.isEmpty() && runner.drawMesh(effect.passes, mesh, time, reason))
+                                drawn = true;
+                        }
+                        if (drawn) {
+                            line(QStringLiteral("eye colour drawn: order %1 %2").arg(effect.renderOrder).arg(effect.material));
+                            continue;
+                        }
+                        if (reason.isEmpty())
+                            reason = QStringLiteral("The eyes could not be placed.");
+                    }
+                    line(QStringLiteral("eye colour skipped: order %1 %2: %3").arg(effect.renderOrder).arg(effect.material, reason));
+                }
+                continue;
+            }
+            if (trackFaces && visual.type == "Component.FaceInsetVisual" && draws.insetEffects.contains(visual.component)) {
+                LensInsetEffect effect = draws.insetEffects[visual.component];
+                reason.clear();
+                // The face a script chose, where one did.
+                for (auto &write : scriptState.writes) {
+                    if (write.kind == "property" && write.name == "faceIndex" && write.target == effect.component && write.value.isDouble()) {
+                        effect.faceIndex = write.value.toInt();
+                        write.applied = true;
+                    }
+                }
+                const QList<int> outline = faceInsetOutline(effect.region);
+                const int node = draws.rig.byUid.value(effect.objectUid, -1);
+                if (outline.isEmpty()) {
+                    reason = QStringLiteral("Face region %1 is not supported.").arg(effect.region);
+                } else if (node < 0 || node >= placed.size() || !draws.cameras.contains(step.component)) {
+                    reason = QStringLiteral("Its place in the scene is not known.");
+                } else if (effect.faceIndex < 0 || effect.faceIndex >= faces.size() || effect.faceIndex >= headFits.size() ||
+                           !headFits[effect.faceIndex].valid) {
+                    ++out.faceAbsent;
+                    continue;
+                }
+                // Under a Head, the rig's matrix is in that head's space.
+                QMatrix4x4 world = reason.isEmpty() ? placed[node] : QMatrix4x4();
+                bool headAbsent = false;
+                for (int above = node; reason.isEmpty() && above >= 0; above = draws.rig.nodes[above].parent) {
+                    if (!draws.rig.nodes[above].head)
+                        continue;
+                    const auto binding = std::find_if(draws.heads.cbegin(), draws.heads.cend(), [&](const LensHeadBinding &head) {
+                        return head.object == draws.rig.nodes[above].uid;
+                    });
+                    // A Head for a face that is not in the picture: nothing to draw, nothing wrong.
+                    if (binding != draws.heads.cend() && binding->faceIndex >= faces.size()) {
+                        headAbsent = true;
+                        break;
+                    }
+                    const auto pose = binding == draws.heads.cend() || binding->faceIndex < 0 || binding->faceIndex >= faces.size()
+                                          ? std::optional<HeadPose>()
+                                          : estimateHeadPose(faces[binding->faceIndex], frame.size());
+                    if (!pose || (binding->attachment != 0 && binding->attachment != 2) || (binding->attachment == 2 && candide.isEmpty())) {
+                        reason = QStringLiteral("The Head above it could not be placed.");
+                        break;
+                    }
+                    QMatrix4x4 head;
+                    head.translate(pose->translation);
+                    head.rotate(pose->rotation);
+                    if (binding->attachment == 2)
+                        head.translate(attachPoint(binding->faceIndex, binding->attachVertex, binding->attachWeight));
+                    world = binding->cameraWorld * head * world;
+                    break;
+                }
+                if (headAbsent) {
+                    ++out.faceAbsent;
+                    continue;
+                }
+                if (reason.isEmpty()) {
+                    const QList<QPointF> &fitted = headFits[effect.faceIndex].vertices;
+                    QList<QPointF> points;
+                    for (int index : outline)
+                        if (index < fitted.size())
+                            points.append(fitted[index]);
+                    const FaceInsetMesh mesh = buildFaceInset(points, frame.size(), effect.subdivided, effect.contraction, effect.expansion,
+                                                              effect.scaleFactor);
+                    const LensCamera3D &camera = draws.cameras[step.component];
+                    const float aspect = float(frame.width()) / frame.height();
+                    QMatrix4x4 projection;
+                    if (camera.orthographic)
+                        projection.ortho(-camera.size * aspect / 2, camera.size * aspect / 2, -camera.size / 2, camera.size / 2,
+                                         camera.nearPlane, camera.farPlane);
+                    else
+                        projection.perspective(camera.deviceProperty != 0 ? deviceFieldOfView : camera.fov, aspect, camera.nearPlane,
+                                               camera.farPlane);
+                    const QMatrix4x4 toClip = projection * camera.world.inverted() * world;
+                    // One unit of the inset is picture height / (2 * scaleFactor) pixels.
+                    const float perPixel = 2 * effect.scaleFactor / frame.height();
+                    QList<float> vertices;
+                    for (qsizetype i = 0; i < mesh.offsets.size(); ++i) {
+                        const QPointF offset = mesh.offsets[i], from = mesh.centre + offset;
+                        const QVector4D clip = toClip * QVector4D(float(offset.x()) * perPixel * (effect.flipX ? -1 : 1),
+                                                                  float(-offset.y()) * perPixel * (effect.flipY ? -1 : 1), 0, 1);
+                        const float wClip = clip.w() != 0 ? clip.w() : 1;
+                        vertices << clip.x() / wClip << clip.y() / wClip << float(from.x() / frame.width()) << float(from.y() / frame.height())
+                                 << mesh.fade[i];
+                    }
+                    if (!mesh.valid())
+                        reason = QStringLiteral("The region has no outline in this picture.");
+                    else if (runner.drawInset(vertices, mesh.indices, reason))
+                        line(QStringLiteral("inset drawn: order %1 %2").arg(effect.renderOrder).arg(effect.object));
+                }
+                if (!reason.isEmpty()) {
+                    ++out.skipped;
+                    line(QStringLiteral("inset skipped: order %1 %2: %3").arg(effect.renderOrder).arg(effect.object, reason));
+                }
+                continue;
+            }
+            if (trackFaces && visual.type == "Component.LiquifyVisual" && !draws.liquify.isEmpty()) {
+                // The engine applies a camera's liquify points in one pass; so does this,
+                // at the first of them. Points are placed as the CPU renderer places them.
+                if (liquified)
+                    continue;
+                liquified = true;
+                QList<std::array<float, 4>> points;
+                // Radius and intensity as scripts set them, where they set any.
+                const auto scripted = scriptLiquify(scriptState);
+                for (const LiquifyPoint &stored : std::as_const(draws.liquify)) {
+                    LiquifyPoint point = stored;
+                    if (const auto set = scripted.constFind(point.component); set != scripted.cend()) {
+                        if (!std::isnan(set->first))
+                            point.radius = float(set->first);
+                        if (!std::isnan(set->second))
+                            point.coefficient = float(set->second);
+                    }
+                    if (point.faceIndex < 0 || point.faceIndex >= faces.size() || point.coefficient == 1 || !(point.coefficient > 0) ||
+                        points.size() >= 8)
+                        continue;
+                    const FacePoints &face = faces[point.faceIndex];
+                    const QPointF leftEye = (face[36] + face[39]) / 2, rightEye = (face[42] + face[45]) / 2;
+                    QPointF center = point.anchor == LiquifyPoint::Anchor::LeftEye    ? leftEye
+                                     : point.anchor == LiquifyPoint::Anchor::RightEye ? rightEye
+                                     : point.anchor == LiquifyPoint::Anchor::Nose     ? face[29]
+                                                                                      : face[66];
+                    if (point.anchor == LiquifyPoint::Anchor::Other) {
+                        // Any other point of the face: on the face model as fitted to this picture.
+                        if (point.faceIndex >= headFits.size() || !headFits[point.faceIndex].valid)
+                            continue;
+                        const QList<QPointF> &fitted = headFits[point.faceIndex].vertices;
+                        center = {};
+                        bool inside = true;
+                        for (size_t i = 0; i < 3; ++i) {
+                            if (point.weights[i] == 0)
+                                continue;
+                            inside = inside && point.vertices[i] < fitted.size();
+                            if (inside)
+                                center += fitted[point.vertices[i]] * double(point.weights[i]);
+                        }
+                        if (!inside)
+                            continue;
+                    }
+                    // Radii are in centimetres; the eyes are taken to be 6.28 cm apart.
+                    const double radius = point.radius * std::hypot(rightEye.x() - leftEye.x(), rightEye.y() - leftEye.y()) / 6.28;
+                    if (radius > 0)
+                        points.append({float(center.x()), float(center.y()), float(radius * radius), (point.coefficient - 1) * 0.5f});
+                }
+                if (points.isEmpty()) {
+                    ++out.faceAbsent;
+                } else if (runner.liquify(points, reason)) {
+                    out.liquifyPoints += int(points.size());
+                    line(QStringLiteral("liquify drawn: %1 of %2 point(s)").arg(points.size()).arg(draws.liquifyComponents));
+                } else {
+                    line(QStringLiteral("liquify skipped: %1").arg(reason));
+                }
+                continue;
+            }
+            if (visual.type != "Component.PostEffectVisual") {
+                ++pending[visual.type];
+                continue;
+            }
+            for (const auto &effect : draws.postEffects.value(visual.component)) {
+                reason = effect.problem;
+                if (reason.isEmpty() && runner.drawPostEffect(effect.passes, time, reason)) {
+                    ++out.drawn;
+                    line(QStringLiteral("drawn: order %1 %2").arg(effect.renderOrder).arg(effect.material));
+                    continue;
+                }
+                ++out.skipped;
+                line(QStringLiteral("skipped: order %1 %2: %3").arg(effect.renderOrder).arg(effect.material, reason));
+            }
+        }
+        if (!maskImage.isNull() && !runner.endMask(maskImage, maskInverted, reason))
+            line("camera mask failed: " + reason);
+    }
+    runner.setSecondOutput({});
+    if (wantLines) {
+        for (const auto &name : runner.unsetUniforms())
+            line("  unset uniform: " + name);
+        for (auto it = pending.cbegin(); it != pending.cend(); ++it)
+            line(QStringLiteral("pending: %1 %2").arg(it.value()).arg(it.key()));
+        if (!plan.unseen.isEmpty())
+            line(QStringLiteral("unseen: %1 visual(s) on no camera layer").arg(plan.unseen.size()));
+    }
+    const QImage result = runner.endFrame(plan.output, error, true);
+    runner.release();
+    out.drawMs = clock.nsecsElapsed() / 1e6;
+    return result;
+}

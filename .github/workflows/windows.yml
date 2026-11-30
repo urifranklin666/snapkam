@@ -1,0 +1,199 @@
+# Builds SnapKam for Windows, checks it on Windows, and makes SnapKam-Setup.exe.
+# The installer is attached to every run (Actions, the run, Artifacts). A tag
+# such as v0.2.0 publishes it as a GitHub Release of that tag, and every push
+# to main or the Windows port branch replaces the "latest-build" prerelease.
+# Neither is published unless SnapKam started and drew its window on the runner.
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # only used to publish the releases
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep line endings as committed
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            make
+            curl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-declarative
+            mingw-w64-ucrt-x86_64-qt6-multimedia
+            mingw-w64-ucrt-x86_64-qt6-shadertools
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-imageformats
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-angleproject
+            mingw-w64-ucrt-x86_64-egl-headers
+            mingw-w64-ucrt-x86_64-gles-headers
+            mingw-w64-ucrt-x86_64-libarchive
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-duktape
+            mingw-w64-ucrt-x86_64-dlib
+            mingw-w64-ucrt-x86_64-ntldd
+            mingw-w64-ucrt-x86_64-nsis
+            mingw-w64-ucrt-x86_64-innoextract
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-i686-gcc
+
+      - name: Versions
+        run: |
+          pacman -Q | grep -E 'qt6-base|angleproject|dlib|gcc |nsis' || true
+          version=0.1.0
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            version=$(echo "${GITHUB_REF#refs/tags/v}" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || echo 0.1.0)
+          fi
+          echo "SNAPKAM_VERSION=$version" >> "$GITHUB_ENV"
+          echo "Version $version"
+
+      - name: Build
+        run: windows/build-msys2.sh
+
+      - name: Checks that need no camera
+        shell: pwsh
+        working-directory: build/windows/tests
+        run: |
+          foreach ($test in 'pipehelper-test', 'platformpaths-test', 'resourcefetch-test', 'densefacemesh-test') {
+            & ".\$test.exe"
+            if ($LASTEXITCODE) { throw "$test failed" }
+          }
+
+      - name: The download tool's checks
+        shell: pwsh
+        run: python -m unittest tests.test_fetch_snap_resources -v
+
+      - name: Install SnapKam silently
+        shell: pwsh
+        run: |
+          $setup = Start-Process dist\SnapKam-Setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode) { throw "the installer returned $($setup.ExitCode)" }
+          $installed = "$env:ProgramFiles\SnapKam"
+          foreach ($file in 'snapkam.exe', 'snapkam-camera64.dll', 'snapkam-camera32.dll', 'innoextract.exe',
+                            'python\python.exe', 'tools\fetch_snap_resources.py', 'Uninstall.exe') {
+            if (-not (Test-Path "$installed\$file")) { throw "missing after install: $file" }
+          }
+          if (-not (Test-Path 'Registry::HKEY_CLASSES_ROOT\CLSID\{6B2A47B0-5C1E-4F43-9C38-2D7E1A9B5E10}\InprocServer32')) {
+            throw 'the camera is not registered'
+          }
+
+      - name: DirectShow's sample grabber, which the camera test uses
+        shell: pwsh
+        run: |
+          # Desktop Windows has qedit.dll; Windows Server may need its Media Foundation feature.
+          if (-not (Test-Path "$env:WINDIR\System32\qedit.dll")) {
+            Install-WindowsFeature Server-Media-Foundation | Format-List
+          }
+          Test-Path "$env:WINDIR\System32\qedit.dll"
+
+      - name: The installed camera, as 64- and 32-bit apps see it
+        shell: pwsh
+        working-directory: build/windows/tests
+        run: |
+          $installed = "$env:ProgramFiles\SnapKam"
+          .\camera-test64.exe "$installed\snapkam-camera64.dll"
+          if ($LASTEXITCODE) { throw 'camera-test64 failed' }
+          .\camera-test32.exe "$installed\snapkam-camera32.dll"
+          if ($LASTEXITCODE) { throw 'camera-test32 failed' }
+          .\windowscamera-test.exe "$installed"
+          if ($LASTEXITCODE) { throw 'windowscamera-test failed' }
+
+      - name: The installed bundled Python runs the helpers' libraries
+        shell: pwsh
+        run: |
+          & "$env:ProgramFiles\SnapKam\python\python.exe" -c "import numpy, onnxruntime, ai_edge_litert.interpreter; print('helpers import fine')"
+          if ($LASTEXITCODE) { throw 'the bundled Python cannot import the helpers libraries' }
+
+      - name: SnapKam starts and draws (pictures under Artifacts)
+        id: smoke
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          $app = "$env:ProgramFiles\SnapKam\snapkam.exe"
+          # One built-in effect drawn through ANGLE on a still picture.
+          $effect = Start-Process $app -ArgumentList '--try-effect', "$PWD\native\src\effects\neon-wire.glsl", "$PWD\docs\screenshots\icon.png", "$PWD\smoke\effect.png" -Wait -PassThru
+          "effect exit code: $($effect.ExitCode)"
+          # The window, with the test pattern, saved after a few seconds.
+          $env:SNAPCAM_SCREENSHOT = "$PWD\smoke\window.png"
+          $env:SNAPCAM_SCREENSHOT_DELAY = '6000'
+          # SnapKam has no console: send Qt's messages to a file to show them here.
+          $env:QT_FORCE_STDERR_LOGGING = '1'
+          $env:QML_IMPORT_TRACE = '1'
+          $window = Start-Process $app -ArgumentList '--test-pattern' -Wait -PassThru `
+            -RedirectStandardError smoke\window-log.txt -RedirectStandardOutput smoke\window-out.txt
+          "window exit code: $($window.ExitCode)"
+          '--- SnapKam messages (last 60 lines) ---'
+          Get-Content smoke\window-log.txt -Tail 60
+          '--- QML modules installed ---'
+          Get-ChildItem "$env:ProgramFiles\SnapKam\qml" -Directory | ForEach-Object { $_.Name }
+          Get-ChildItem "$env:ProgramFiles\SnapKam\qml\QtQuick" -Directory -ErrorAction SilentlyContinue | ForEach-Object { "QtQuick/$($_.Name)" }
+          Get-ChildItem smoke
+          if (-not (Test-Path smoke\effect.png) -or -not (Test-Path smoke\window.png)) { throw 'a picture is missing' }
+
+      - name: Uninstall silently
+        shell: pwsh
+        run: |
+          $installed = "$env:ProgramFiles\SnapKam"
+          $remove = Start-Process "$installed\Uninstall.exe" -ArgumentList '/S', "_?=$installed" -Wait -PassThru
+          if ($remove.ExitCode) { throw "the uninstaller returned $($remove.ExitCode)" }
+          if (Test-Path "$installed\snapkam.exe") { throw 'snapkam.exe is still there' }
+          if (Test-Path 'Registry::HKEY_CLASSES_ROOT\CLSID\{6B2A47B0-5C1E-4F43-9C38-2D7E1A9B5E10}') { throw 'the camera is still registered' }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SnapKam-Setup
+          path: dist/SnapKam-Setup.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-pictures
+          path: smoke/
+          if-no-files-found: ignore
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v') && steps.smoke.outcome == 'success'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/SnapKam-Setup.exe
+          generate_release_notes: true
+
+      # One download link that always holds the newest build that passed:
+      # .../releases/download/latest-build/SnapKam-Setup.exe
+      # The tag is made with the workflow's own token, so it starts no new run.
+      - name: Replace the latest-build prerelease
+        if: >-
+          github.event_name == 'push' && steps.smoke.outcome == 'success' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/Snapkam---windows-port')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest-build --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || true
+          gh release create latest-build dist/SnapKam-Setup.exe --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --title "Latest build" \
+            --notes "Built from ${GITHUB_REF_NAME} at ${GITHUB_SHA}. Replaced by every push that passes the Windows checks; for a fixed version, take a numbered release."

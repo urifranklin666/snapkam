@@ -1,0 +1,5 @@
+LIBRARY sc
+EXPORTS
+MFEnumDeviceSources=SnapEnumDeviceSources
+MFGetService=mf.MFGetService
+MFCreateAudioRenderer=mf.MFCreateAudioRenderer

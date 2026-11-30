@@ -1,0 +1,5 @@
+# Scripts run under bash on Windows too (MSYS2, CI): keep their line endings.
+*.sh text eol=lf
+native/bin/* text eol=lf
+# Applied byte for byte to softcam's sources.
+*.patch -text

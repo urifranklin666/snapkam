@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 2 ]]; then
+    echo "Usage: $0 archive.asset camera-portrait.png" >&2
+    exit 2
+fi
+archive=$(realpath "$1")
+portrait=$(realpath "$2")
+cd "$(dirname "$0")/.."
+mkdir -p build
+export PKG_CONFIG_PATH="$PWD/build/face-deps/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+c++ -O2 -std=c++17 -fPIC -DSNAPCAM_DLIB -Isrc tests/tracking_test.cpp \
+    src/{lensrenderer,colorlut,lensarchive,lensframe,facemesh,facewarp,headmesh,headpose,winglighting,headmeshload,eyemesh,facetracker,scenerecords,retouch}.cpp \
+    $(pkg-config --cflags --libs Qt6Gui Qt6Concurrent libarchive libzstd dlib-1) -o build/tracking-test
+exec build/tracking-test "$archive" "$portrait"
