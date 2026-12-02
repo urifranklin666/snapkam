@@ -18,6 +18,8 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
         $(pkg-config --cflags --libs Qt6Core) -o build/renderplan-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lensscript_test.cpp src/lensscript.cpp \
         $(pkg-config --cflags --libs Qt6Gui duktape) -o build/lensscript-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/prefabrecords_test.cpp src/prefabrecords.cpp src/scenerecords.cpp src/lensarchive.cpp src/lensframe.cpp src/facemesh.cpp src/headmesh.cpp src/headpose.cpp src/winglighting.cpp src/facewarp.cpp src/headmeshload.cpp src/eyemesh.cpp \
+        $(pkg-config --cflags --libs Qt6Concurrent Qt6Gui libarchive libzstd) -o build/prefabrecords-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/segmenter_test.cpp src/segmenter.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -pthread -o build/segmenter-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/facetrack_test.cpp \
@@ -44,6 +46,8 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
         $(pkg-config --cflags --libs Qt6Gui) -o build/lenshair-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/hairhide_test.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -o build/hairhide-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/dnnmodel_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/dnnmodel-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lookat_test.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -o build/lookat-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/densefacemesh_test.cpp \
@@ -62,6 +66,7 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
 "$native_dir/build/shaderpreprocessor-test"
 "$native_dir/build/renderplan-test"
 "$native_dir/build/lensscript-test"
+"$native_dir/build/prefabrecords-test"
 "$native_dir/build/segmenter-test"
 "$native_dir/build/facetrack-test"
 "$native_dir/build/pipehelper-test"
@@ -75,6 +80,7 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
 "$native_dir/build/faceinset-test"
 "$native_dir/build/lenshair-test"
 "$native_dir/build/hairhide-test"
+"$native_dir/build/dnnmodel-test"
 "$native_dir/build/lookat-test"
 "$native_dir/build/densefacemesh-test"
 "$native_dir/build/effectstage-test"

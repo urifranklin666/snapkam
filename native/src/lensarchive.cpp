@@ -87,9 +87,34 @@ QByteArray lzcMember(const QByteArray &data, const QByteArray &name, int limit)
     return lastData.mid(offset, size);
 }
 
-// Read one named archive member, rejecting ambiguous duplicates. All data stays in memory.
-QByteArray member(const QByteArray &zipData, const QByteArray &name, int limit)
+// Resolve "." and ".." in a member path. Nested asset packs name members as
+// "pack/uuid/../uuid/Files/File1.mesh"; the zip stores the resolved path.
+QByteArray resolvedMemberName(const QByteArray &name)
 {
+    QList<QByteArray> parts;
+    for (const QByteArray &part : name.split('/')) {
+        if (part.isEmpty() || part == ".")
+            continue;
+        if (part == "..") {
+            if (!parts.isEmpty())
+                parts.removeLast();
+            continue;
+        }
+        parts.append(part);
+    }
+    QByteArray joined;
+    for (const QByteArray &part : parts) {
+        if (!joined.isEmpty())
+            joined += '/';
+        joined += part;
+    }
+    return joined;
+}
+
+// Read one named archive member, rejecting ambiguous duplicates. All data stays in memory.
+QByteArray member(const QByteArray &zipData, const QByteArray &path, int limit)
+{
+    const QByteArray name = resolvedMemberName(path);
     if (isLzc(zipData))
         return lzcMember(zipData, name, limit);
     using Reader = std::unique_ptr<archive, decltype(&archive_read_free)>;

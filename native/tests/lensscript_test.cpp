@@ -55,15 +55,22 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
                                                       item({val("name", "baseTex"), val("type", "texture"),
                                                             ref("value", "t:1")})})})})}),
         item({val("uid", "t:1"), val("type", "Asset.Texture"), val("name", "Mask")}),
+        item({val("uid", "p:1"), val("type", "Asset.ObjectPrefab"), val("name", "Prefab")}),
+        item({val("uid", "rm:1"), val("type", "Asset.RenderMesh"), val("name", "Face Mesh")}),
         item({val("uid", "m:2"), val("type", "Asset.Material"), val("name", "Other"),
               grp("passes", {item({grp("properties", {item({val("name", "baseTex"), val("type", "texture"), ref("value", "t:1")})})})})}),
         item({val("uid", "t:2"), val("type", "Asset.Texture"), val("name", "Picture"),
               grp("provider", {val("type", "Provider.FileTextureProvider"), grp("fileinfo", {val("path", "Files/picture.png")})})}),
-        scriptAsset("s:swap", "Files/swap.js"), scriptAsset("s:move", "Files/move.js"), scriptAsset("s:make", "Files/make.js"), scriptAsset("s:ontap", "Files/ontap.js"), scriptAsset("s:anim", "Files/anim.js"), scriptAsset("s:faces", "Files/faces.js"), scriptAsset("s:lips", "Files/lips.js"), scriptAsset("s:look", "Files/look.js"), scriptAsset("s:shares", "Files/shares.js"), scriptAsset("s:asks", "Files/asks.js"),
+        scriptAsset("s:swap", "Files/swap.js"), scriptAsset("s:move", "Files/move.js"), scriptAsset("s:make", "Files/make.js"), scriptAsset("s:madehead", "Files/madehead.js"), scriptAsset("s:lipsfix", "Files/lipsfix.js"), scriptAsset("s:layers", "Files/layers.js"), scriptAsset("s:ontap", "Files/ontap.js"), scriptAsset("s:anim", "Files/anim.js"), scriptAsset("s:faces", "Files/faces.js"), scriptAsset("s:lips", "Files/lips.js"), scriptAsset("s:look", "Files/look.js"), scriptAsset("s:shares", "Files/shares.js"), scriptAsset("s:asks", "Files/asks.js"),
         scriptAsset("s:tracer", "Files/tracer.js"), scriptAsset("s:bad", "Files/bad.js"),
         scriptAsset("s:events", "Files/events.js"), scriptAsset("s:api", "Files/api.js"),
         scriptAsset("s:wrapped", "Files/wrapped.ls"), scriptAsset("s:throws", "Files/throws.js"),
-        scriptAsset("s:camera", "Files/camera.js"),
+        scriptAsset("s:camera", "Files/camera.js"), scriptAsset("s:st", "Files/st.js"),
+        scriptAsset("s:old", "Files/old.js"), scriptAsset("s:oldmixer", "Files/oldmixer.js"),
+        scriptAsset("s:older", "Files/older.js"), scriptAsset("s:prefab", "Files/prefab.js"),
+        scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"),
+        scriptAsset("s:tween", "Tween/Fake"),
+        scriptAsset("s:usetween", "Files/usesTween.js"),
     };
     QJsonArray objects{object("o:cam", "Camera",
                               {item({val("uid", "c:cam"), val("type", "Component.Camera"), val("isenabled", true)})},
@@ -81,6 +88,16 @@ static QByteArray wrap(const QByteArray &source)
     QByteArray data("\x02\x00\x00\x00", 4);
     for (qsizetype i = 0; i < source.size(); ++i)
         data.append(char(source[i] ^ key[i % 32]));
+    return data;
+}
+
+// The older encrypted form: header version 1, a 23-byte key.
+static QByteArray wrapV1(const QByteArray &source)
+{
+    static const char key[] = "some default@key1k31203";
+    QByteArray data("\x01\x00\x00\x00", 4);
+    for (qsizetype i = 0; i < source.size(); ++i)
+        data.append(char(source[i] ^ key[i % 23]));
     return data;
 }
 
@@ -106,6 +123,30 @@ static QByteArray sources(const QString &path)
                "script.picture.mainPass.globalSeen = new vec2(typeof sharedThing === 'number' ? sharedThing : -1, 0);\n"
                "script.head.getTransform().setLocalScale(new vec3(2, 2, 2));\n"
                "script.head.getTransform().getWorldPosition();\n";
+    if (path == "Files/madehead.js")
+        return "var head = script.getSceneObject().createComponent('Component.Head');\n"
+               "head.faceIndex = 0;\n"
+               "head.setAttachmentPointType(AttachmentPointType.CandideCenter);\n"
+               "script.picture.mainPass.before = new vec2(head.getFacesCount(), head.getLandmark(62).x);\n"
+               "script.createEvent('UpdateEvent').bind(function () {\n"
+               "    var lip = head.getLandmark(62);\n"
+               "    script.picture.mainPass.lipSeen = new vec3(lip.x, lip.y, head.getFacesCount());\n"
+               "});\n";
+    if (path == "Files/lipsfix.js")
+        return "var mask = script.getSceneObject().getFirstComponent('Component.FaceMaskVisual');\n"
+               "var head = script.getSceneObject().createComponent('Component.Head');\n"
+               "head.faceIndex = mask.faceIndex;\n"
+               "script.createEvent('UpdateEvent').bind(function () {\n"
+               "    var gap = head.getPosition2d(62).distance(head.getPosition2d(66)) / (head.getSize().y * 0.5);\n"
+               "    script.picture.mainPass.gap = new vec2(mask.faceIndex, gap);\n"
+               "});\n";
+    if (path == "Files/layers.js")
+        return "var camera = script.camera, object = script.getSceneObject();\n"
+               "var seen = camera.renderLayer, none = seen.except(seen);\n"
+               "script.picture.mainPass.layers = new vec4(seen.__layers, none.isEmpty() ? 1 : 0, object.layer.union(LayerSet.fromNumber(3)).__layers,\n"
+               "                                           seen.contains(LayerSet.fromNumber(40)) ? 1 : 0);\n"
+               "object.layer = none;\n"
+               "script.picture.mainPass.hidden = object.layer.isEmpty() ? 1 : 0;\n";
     if (path == "Files/make.js")
         return "var object = script.getSceneObject();\n"
                "var sound = object.getComponentCount('Component.AudioComponent') > 0 ? null : object.createComponent('Component.AudioComponent');\n"
@@ -114,7 +155,7 @@ static QByteArray sources(const QString &path)
                "var other = object.createComponent('Component.ScriptComponent');\n"
                "other.createEvent('TapEvent').bind(function () {\n"
                "    script.picture.mainPass.tappedThere = new vec2(1, sound.isPlaying() ? 1 : 0);\n"
-               "    object.createComponent('Component.Head');\n"
+               "    object.createComponent('Component.FaceMaskVisual');\n"
                "});\n"
                "script.picture.mainMaterial.getPass(0).rootsSeen = new vec3(global.scene.getRootObjectsCount(), scene.isRecording() ? 1 : 0,\n"
                "    scene.getRootObject(0).name === 'Camera' ? 1 : 0);\n"
@@ -156,6 +197,36 @@ static QByteArray sources(const QString &path)
                "    var jump = mixer.getLayer('jump');\n"
                "    if (jump.isPlaying()) jump.pause(); else jump.resume();\n"
                "});\n";
+    if (path == "Files/old.js")
+        return "script.picture.mainPass.fade = new vec2(self.fadeUpSpeed, 1);\n";
+    if (path == "Files/oldmixer.js")
+        return "var mixer = script.mixer;\n"
+               "mixer.start('BaseLayer');\n"
+               "script.picture.mainPass.layerCount = new vec2(mixer.getLayers().length, 1);\n";
+    if (path == "Files/meshctl.js")
+        return "var control = script.mesh.control;\n"
+               "control.faceIndex = 2;\n"
+               "script.picture.mainPass.meshControl = new vec2(control ? 1 : 0, control.faceIndex);\n";
+    if (path == "Files/prefab.js")
+        return "var inst = script.prefab.instantiate(script.getSceneObject());\n"
+               "var inner = inst.getFirstComponent('Component.ScriptComponent');\n"
+               "script.picture.mainPass.prefab = new vec2(inst ? 1 : 0, inner && inner.api ? 1 : 0);\n";
+    if (path == "Tween/Fake")
+        return "this.TWEEN = { ok: 1 };\n";
+    if (path == "Files/usesTween.js")
+        return "script.picture.mainPass.tween = new vec2(TWEEN.ok, 1);\n";
+    if (path == "Files/older.js")
+        return "info('older says hello');\n"
+               "var q = quat.angleAxis(Math.PI / 2, new vec3(0, 0, 1));\n"
+               "var e = q.toEuler();\n"
+               "script.picture.mainPass.older = new vec4(global.deviceInfoSystem.getDeviceClass(), e.z,\n"
+               "    script.getTransform().getWorldPosition().x, script.picture.getSceneObject().getFirstComponent('Image') ? 1 : 0);\n"
+               "var light = script.light, camera = script.camera;\n"
+               "light.renderLayer = light.renderLayer.union(camera.renderLayer);\n"
+               "script.picture.mainPass.layers = new vec2(light.renderLayer.isEmpty() ? 0 : 1, camera.renderTarget ? 1 : 0);\n"
+               "script.getSceneObject().trigger.isActive();\n"
+               "script.child.destroy();\n"
+               "script.getSceneObject().setParent(camera.getSceneObject());\n";
     if (path == "Files/faces.js")
         return "var first = script.createEvent('MouthOpenedEvent');\n"
                "first.bind(function () { script.picture.mainPass.firstMouth = new vec2(1, 0); });\n"
@@ -193,8 +264,19 @@ static QByteArray sources(const QString &path)
         return "if (script.segmentation) { script.cam.maskTexture = script.mask; }\n"
                "var color = script.picture.mainPass.baseColor;\n"
                "script.picture.mainPass.baseColor = new vec4(color.r, color.g, color.b, color.a + script.strength);\n";
+    if (path == "Files/st.js")
+        return "var st = script.getSceneObject().getFirstComponent('Component.ScreenTransform');\n"
+               "var s = st.localPointToScreenPoint(new vec2(1, 0));\n"
+               "script.picture.mainPass.screenSeen = new vec2(s.x, s.y);\n"
+               "var l = st.screenPointToLocalPoint(new vec2(0.5, 0.25));\n"
+               "script.picture.mainPass.localSeen = new vec2(l.x, l.y);\n"
+               "var w = st.localPointToWorldPoint(new vec2(0, 1));\n"
+               "script.picture.mainPass.worldSeen = new vec2(w.x, w.y);\n"
+               "var p = st.screenPointToParentPoint(new vec2(0.5, 0.25));\n"
+               "script.picture.mainPass.parentSeen = new vec2(p.x, p.y);\n"
+               "st.anchors.setCenter(new vec2(0.5, 0.25));\n";
     if (path == "Files/bad.js")
-        return "print('before');\nscript.picture.getTransform().getWorldTransform();\nprint('after');\n";
+        return "print('before');\nscript.picture.getTransform().getWorldInverse();\nprint('after');\n";
     if (path == "Files/events.js")
         return "script.createEvent('OnStartEvent').bind(function () { script.picture.enabled = false; });\n"
                "script.createEvent('UpdateEvent').bind(function () { script.picture.mainPass.baseColor = new vec4(0, 0, 0, getTime()); });\n"
@@ -246,6 +328,30 @@ static QByteArray sources(const QString &path)
                "pass.setRenderOrder(4);\n"
                "script.cam.colorRenderTargets = list;\n"
                "script.picture.mainPass.seen = new vec2(list.length, scene.getRootObjectsCount());\n";
+    if (path == "Files/meshbuilder.js")
+        return "var b = new MeshBuilder([{name: 'position', components: 3}, {name: 'texture0', components: 2}]);\n"
+               "b.topology = MeshTopology.Triangles;\n"
+               "b.indexType = MeshIndexType.UInt16;\n"
+               "b.appendVerticesInterleaved([0, 0, 0, 0, 0]);\n"
+               "b.appendIndices([0]);\n"
+               "var mesh = b.getMesh();\n"
+               "b.appendVerticesInterleaved([1, 1, 1, 1, 0]);\n"
+               "b.appendIndices([1]);\n"
+               "b.updateMesh();\n"
+               "script.visual.mesh = b.getMesh();\n"
+               "script.picture.mainPass.counts = new vec2(b.getMesh().getVerticesCount(), b.getMesh().getIndicesCount());\n";
+    if (path == "Files/proctex.js")
+        return "var p = ProceduralTextureProvider.create(4, 2, Colorspace.RGBA);\n"
+               "p.control.setPixels(0, 0, 4, 2, new Uint8Array(32));\n"
+               "p.control.setPixels(0, 0, 1, 1, new Uint8Array([1, 2, 3, 4]));\n"
+               "script.picture.mainPass.tex = p;\n";
+    if (path == "Files/ml.js")
+        return "var builder = MachineLearning.createInputBuilder();\n"
+               "builder.setName('cond');\n"
+               "builder.setShape(new vec3(1, 1, 4));\n"
+               "var placeholder = builder.build();\n"
+               "placeholder.data.set(2);\n"
+               "script.picture.mainPass.seen = new vec2(placeholder.data.get(), placeholder.name === 'cond' ? 1 : 0);\n";
     if (path == "Files/throws.js")
         return "var a = 1;\nundefinedFunction();\n";
     if (path == "Files/wrapped.ls")
@@ -267,6 +373,10 @@ static void decoding()
     check(decodeLensScript(wrap("var a = 1;\n// \xc3\xa9\n")) == "var a = 1;\n// \xc3\xa9\n", "decoding spans UTF-8 text");
     check(decodeLensScript(QByteArray("\x03\x00\x00\x00zz", 6)).isEmpty(), "another version word is rejected");
     check(decodeLensScript(QByteArray("\x02\x00\x00\x00&", 5)).isEmpty(), "control characters are rejected");
+    check(decodeLensScript(wrapV1("// WorldObjectController.js\n// Event: Lens Initialized\n")) ==
+              "// WorldObjectController.js\n// Event: Lens Initialized\n",
+          "a version 1 script decodes with the older key");
+    check(decodeLensScript(QByteArray("\x01\x00\x00\x00zz", 6)).isEmpty(), "version 1 control characters are rejected");
 }
 
 static void tracer()
@@ -344,7 +454,7 @@ static void failuresAndEvents()
           "only an event the host never fires is listed as waiting");
     const auto *enabled = find(result, "enabled");
     check(enabled && enabled->target == "c:image" && enabled->value == false, "OnStartEvent callbacks run after startup");
-    check(bad.error == "Unsupported API: Transform.getWorldTransform" &&
+    check(bad.error == "Unsupported API: Transform.getWorldInverse" &&
               bad.prints == QStringList{"before"},
           "an unprovided member stops the script and is named");
     const auto *strength = find(result, "strength");
@@ -471,8 +581,8 @@ static void transformWrites()
     check(near("rightSeen", 0, 1, 0), "an object's right follows its turn");
     check(near("localSeen", 0, 5.5, 0), "a world position is set through the parent's place");
     check(near("globalSeen", 7, 0, 0), "a script file's top-level this is the global object");
-    check(result.runs[0].error.contains("getWorldPosition of an object that tracking"),
-          "world questions about a tracked object are refused");
+    check(result.runs[0].error.isEmpty(),
+          "world questions about a tracked object answer with the scene's rest place instead of failing");
     const auto moved = scriptTransforms(result);
     check(moved.value("o:mover").hasPosition && moved.value("o:mover").position == QVector3D(11, 0, 0) && moved.value("o:mover").hasRotation &&
               std::abs(moved.value("o:mover").rotation.scalar() - std::sqrt(0.5f)) < 1e-6f && std::abs(moved.value("o:mover").rotation.z() - std::sqrt(0.5f)) < 1e-6f &&
@@ -514,8 +624,8 @@ static void createdThings()
     check(host.tap(0.5, 0.5, error), "a tap is delivered");
     const auto *tapped = find(host.result(), "tappedThere");
     check(tapped && tapped->value == QJsonArray{1, 0}, "that event fires, and a sound never counts as playing");
-    check(host.result().runs[0].error == "Unsupported API: SceneObject.createComponent of Component.Head",
-          "components the renderer would have to draw are refused by name");
+    check(host.result().runs[0].error == "Unsupported API: SceneObject.createComponent of Component.FaceMaskVisual",
+          "a component this host does not make is refused by name");
 }
 
 // One script reading what another put on its `script`, and answers the host gives after a script has returned.
@@ -682,6 +792,188 @@ static void animationClips()
             check(write.applied, "collected clip states are marked applied");
 }
 
+// An old mixer with no clip list, and an old script that names the script object `self`.
+static void oldForms()
+{
+    const QJsonObject mixer = object("o:oldmixer", "OldMixer",
+                                     {item({val("uid", "c:oldmixer"), val("type", "Component.AnimationMixer"), val("isenabled", true)})});
+    const QJsonObject user = object("o:olduser", "OldUser",
+        QJsonArray{scriptComponent("c:old", "s:old",
+                         QJsonArray{item({val("type", "Value.FloatValue"), val("uid", "v:fade"), val("value", 0.25)})},
+                          QJsonArray{input("fadeUpSpeed", "Value.FloatValue", "v:fade"), input("picture", "Component.Image", "c:image")})});
+    const QJsonObject driver = object("o:olddriver", "OldDriver",
+        QJsonArray{scriptComponent("c:olddriver", "s:oldmixer", {},
+                         QJsonArray{input("mixer", "Component.AnimationMixer", "c:oldmixer"), input("picture", "Component.Image", "c:image")})});
+    LensScriptHost host;
+    QString error;
+    const bool started = host.start(scene({mixer, user, driver}), sources, 0, error);
+    check(started, "the old forms start");
+    bool clean = true;
+    for (const auto &run : host.result().runs)
+        clean = clean && run.error.isEmpty();
+    check(clean, "the old script object `self` and the unnamed BaseLayer do not fail a script");
+    const auto *fade = find(host.result(), "fade");
+    check(fade && fade->value == QJsonArray{0.25, 1}, "an input read through `self` is the script's input");
+    const auto *layers = find(host.result(), "layerCount");
+
+    check(layers && layers->value == QJsonArray{1, 1}, "an old mixer with no clips still has its BaseLayer");
+}
+
+// A library component's globals exist before the scripts that use them, even when
+// the library sits later in the scene.
+static void libraryOrder()
+{
+    const QJsonObject user = object("o:uses", "Uses",
+        QJsonArray{scriptComponent("c:uses", "s:usetween", {}, QJsonArray{input("picture", "Component.Image", "c:image")})});
+    const QJsonObject library = object("o:lib", "Library",
+        QJsonArray{scriptComponent("c:lib", "s:tween", {}, {})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user, library}), sources, 0, error) && host.result().runs.size() == 2 &&
+              host.result().runs[0].error.isEmpty() && host.result().runs[1].error.isEmpty(),
+          "a library later in the scene still defines its global first");
+    const auto *tween = find(host.result(), "tween");
+    check(tween && tween->value == QJsonArray{1, 1}, "the script that uses the library sees its global");
+}
+
+// A mesh asset's control is reachable from the asset and accepts a face index.
+static void meshControl()
+{
+    const QJsonObject user = object("o:mesh", "MeshUser",
+        QJsonArray{scriptComponent("c:mesh", "s:meshctl", {},
+                                   QJsonArray{input("mesh", "Asset.RenderMesh", "rm:1"),
+                                              input("picture", "Component.Image", "c:image")})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "a mesh asset's control can be written");
+    const auto *control = find(host.result(), "meshControl");
+    check(control && control->value == QJsonArray{1, 2}, "the mesh control holds the face index");
+}
+
+// A prefab instance has a scene object and an empty script component for the template.
+static void prefabInstances()
+{
+    const QJsonObject user = object("o:prefab", "PrefabUser",
+        QJsonArray{scriptComponent("c:prefab", "s:prefab", {},
+                                   QJsonArray{input("prefab", "Asset.ObjectPrefab", "p:1"),
+                                              input("picture", "Component.Image", "c:image")})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "instantiating a prefab and asking for its script component runs");
+    const auto *prefab = find(host.result(), "prefab");
+    check(prefab && prefab->value == QJsonArray{1, 1}, "a prefab instance has an empty script component with an api");
+}
+
+// A mesh a script builds: a scene asset with a UID, its data in a record, and a
+// visual that points at it.
+static void scriptMeshes()
+{
+    const QJsonObject user = object("o:mb", "MeshBuilderUser",
+        {scriptComponent("c:mb", "s:meshbuild", {},
+                         {input("visual", "Component.RenderMeshVisual", "c:vis"), input("picture", "Component.Image", "c:image")}),
+         item({val("uid", "c:vis"), val("type", "Component.RenderMeshVisual"), val("isenabled", true)})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "a script can build a mesh and give it to a visual");
+    const LensScriptWrite *mesh = nullptr;
+    for (const auto &write : host.result().writes)
+        if (write.kind == "mesh")
+            mesh = &write;
+    check(mesh && mesh->type == "Asset.RenderMesh", "the mesh is described as a mesh asset");
+    const auto data = QJsonDocument::fromJson(mesh ? mesh->value.toString().toUtf8() : QByteArray()).object();
+    check(data.value("attributes").toArray().size() == 2 && data.value("vertices").toArray().size() == 10 &&
+              data.value("indices").toArray().size() == 2,
+          "its attributes, vertices and indices travel with it");
+    bool referenced = false;
+    for (const auto &write : host.result().writes)
+        if (write.kind == "property" && write.target == "c:vis" && write.name == "mesh" && mesh &&
+            write.value.toObject().value("ref").toString() == mesh->target)
+            referenced = true;
+    check(referenced, "the visual points at the mesh's uid");
+    const auto *counts = find(host.result(), "counts");
+    check(counts && counts->value == QJsonArray{2, 2}, "the mesh counts its vertices and indices");
+}
+
+// A texture a script creates and writes pixels into, given to a material pass.
+static void proceduralTextures()
+{
+    const QJsonObject user = object("o:pt", "TextureUser",
+        {scriptComponent("c:pt", "s:proctex", {},
+                         {input("picture", "Component.Image", "c:image")})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "a script can make a texture and write pixels into it");
+    QString uid;
+    int writes = 0;
+    for (const auto &write : host.result().writes) {
+        if (write.kind == "create" && write.type == "Asset.Texture")
+            uid = write.target;
+        if (write.kind == "proceduralPixels" && write.type == "Asset.Texture")
+            ++writes;
+    }
+    check(!uid.isEmpty() && writes == 2, "both pixel writes are recorded against the made texture");
+    const LensSceneWrites scene = scriptSceneWrites(host.result());
+    const auto batch = scene.proceduralPixels.value(uid);
+    check(batch.size() == 2 && batch.at(0).value("width").toInt() == 4 && batch.at(0).value("height").toInt() == 2 &&
+              batch.at(0).value("channels").toInt() == 4 &&
+              QByteArray::fromBase64(batch.at(0).value("pixels").toString().toLatin1()).size() == 32 &&
+              QByteArray::fromBase64(batch.at(1).value("pixels").toString().toLatin1()).size() == 4,
+          "the pixel writes carry their rectangle, channels and bytes, in order");
+    check(scene.materialTextures.value("m:1").value("tex") == uid,
+          "the material pass points at the made texture");
+}
+
+// An ML input placeholder carries a value a template sets before the build.
+static void mlPlaceholders()
+{
+    const QJsonObject user = object("o:ml", "MLUser",
+        QJsonArray{scriptComponent("c:ml", "s:ml", {}, QJsonArray{input("picture", "Component.Image", "c:image")})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "a built ML input placeholder takes a value");
+    const auto *seen = find(host.result(), "seen");
+    check(seen && seen->value == QJsonArray{0, 1}, "the placeholder keeps its name and answers its data");
+}
+
+// Older APIs: logging, device class, toEuler, light layers, trigger, destroy and setParent.
+static void olderApis()
+{
+    const QJsonObject light = object("o:light", "Light",
+                                     {item({val("uid", "c:light"), val("type", "Component.LightSource"), val("isenabled", true)})});
+    const QJsonObject user = object("o:older", "Older",
+        QJsonArray{scriptComponent("c:older", "s:older", {},
+                                   QJsonArray{input("picture", "Component.Image", "c:image"),
+                                              input("light", "Component.LightSource", "c:light"),
+                                              input("camera", "Component.Camera", "c:cam"),
+                                              input("child", "SceneObject", "o:child")})},
+        QJsonArray{object("o:child", "Child", {})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({light, user}), sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "the older calls run without failing the script");
+    const auto *older = find(host.result(), "older"), *layers = find(host.result(), "layers");
+    const auto near = [](const QJsonValue &value, double want) { return std::abs(value.toDouble(99) - want) < 1e-6; };
+    check(older && near(older->value.toArray().at(0), 3) && near(older->value.toArray().at(1), 90) &&
+              near(older->value.toArray().at(3), 1),
+          "device class, toEuler in degrees, and a component named without its prefix");
+    check(layers && near(layers->value.toArray().at(0), 0), "a light's render layer answers as a LayerSet");
+    const auto edits = scriptSceneWrites(host.result());
+    bool destroyed = false, reparented = false;
+    for (const auto &write : host.result().writes) {
+        if (write.kind == "property" && write.target == "o:child" && write.name == "enabled" && !write.value.toBool(true))
+            destroyed = true;
+        if (write.kind == "property" && write.target == "o:older" && write.name == "parent" && write.value.toString() == "o:cam")
+            reparented = true;
+    }
+    check(destroyed && reparented, "destroy and setParent are recorded");
+    Q_UNUSED(edits);
+}
+
 // Face events reach the callbacks bound for that face.
 static void faceEvents()
 {
@@ -695,6 +987,81 @@ static void faceEvents()
           "the second face's event reaches only the callback that asked for it");
     check(host.faceEvent("MouthOpenedEvent", 0, error) && find(host.result(), "firstMouth"), "an event's face is 0 unless the script says otherwise");
     check(host.faceEvent("NoSuchEvent", 0, error) && host.result().runs[0].error.isEmpty(), "an unknown event is ignored");
+}
+
+// A head a script makes for itself: it answers with the tracked faces, and the scene gets the component.
+static void madeHead()
+{
+    const auto records = scene({object("o:m", "Maker", {scriptComponent("c:mh", "s:madehead", {}, {input("picture", "Component.Image", "c:image")})})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(records, sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "a script may make a head for itself");
+    const auto *before = find(host.result(), "before");
+    check(before && before->value == QJsonArray{0, 0}, "before tracking has said anything there are no faces and a point is the corner");
+    QList<QPointF> face(75, QPointF(0.5, 0.5));
+    face[62] = QPointF(0.25, 0.75);
+    check(host.setFaces({face}, error) && host.update(1.0 / 30, 1.0 / 30, error), "the faces are given and a frame runs");
+    const auto *lip = find(host.result(), "lipSeen");
+    check(lip && lip->value == QJsonArray{0.25, 0.75, 1}, "the made head gives its face's point and the number of faces");
+    const LensSceneWrites writes = scriptSceneWrites(host.result());
+    bool made = false;
+    for (const auto &thing : writes.made)
+        if (thing.type == "Component.Head" && thing.owner == "o:m") {
+            made = true;
+            check(writes.fields.value(thing.uid).value("attachmentPointType").toObject().value("value").toInt(-1) == 1 &&
+                      writes.fields.value(thing.uid).value("faceIndex").toObject().value("value").toInt(-1) == 0,
+                  "its face and attachment point reach the scene");
+        }
+    check(made, "the made head joins the scene on its object");
+    check(host.setFaces({}, error) && host.update(2.0 / 30, 1.0 / 30, error) && find(host.result(), "lipSeen")->value == QJsonArray{0, 0, 0},
+          "with the face gone the count is 0");
+}
+
+// The older "lips fix" template: a face mask's face (stored with its points) is read, and the made head's
+// older calls measure the mouth against the face's height.
+static void lipsFix()
+{
+    const auto records = scene({object("o:lf", "Lips",
+                                       {item({val("uid", "c:mask"), val("type", "Component.FaceMaskVisual"), val("isenabled", true),
+                                              grp("landmarks", {val("faceIndex", 1)})}),
+                                        scriptComponent("c:lf", "s:lipsfix", {}, {input("picture", "Component.Image", "c:image")})})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(records, sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "a script reads the face of a face mask");
+    QList<QPointF> face(75, QPointF(0.5, 0.5));
+    face[71] = QPointF(0.5, 0.25);
+    face[8] = QPointF(0.5, 0.75);
+    face[66] = QPointF(0.5, 0.55);
+    check(host.setFaces({QList<QPointF>(75, QPointF(0.1, 0.1)), face}, error) && host.update(1.0 / 30, 1.0 / 30, error), "two faces are given and a frame runs");
+    const auto *gap = find(host.result(), "gap");
+    check(gap && gap->value.toArray().at(0).toInt(-1) == 1 && std::abs(gap->value.toArray().at(1).toDouble() - 0.1) < 1e-6,
+          "the made head follows the mask's face, and the lip gap is measured against the face's height");
+}
+
+// Layer sets: a camera's and an object's are read from the scene (the newer 64-bit form too) and can be combined.
+static void layerSets()
+{
+    QJsonObject camera = object("o:lc", "Layer Camera", {item({val("uid", "c:lc"), val("type", "Component.Camera"), val("isenabled", true),
+                                                               QJsonObject{{"name", "layerV2"}, {"hex", "0200000000010000"}}})});
+    QJsonObject holder = object("o:lh", "Holder", {scriptComponent("c:ls", "s:layers", {}, {input("picture", "Component.Image", "c:image"),
+                                                                                           input("camera", "Component.Camera", "c:lc")})});
+    QJsonArray fields = holder.value("children").toArray();
+    fields.append(val("layer", 4));
+    holder.insert("children", fields);
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({camera, holder}), sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
+          "a script reads and combines layer sets");
+    const auto *layers = find(host.result(), "layers");
+    check(layers && layers->value == QJsonArray{2 + 1099511627776.0, 1, 12, 1}, "a camera's layers, their difference, a union and a test of membership");
+    const auto *hidden = find(host.result(), "hidden");
+    check(hidden && hidden->value.toDouble(-1) == 1, "an object put on no layer reads back as on none");
+    bool written = false;
+    for (const auto &write : host.result().writes)
+        written = written || (write.target == "o:lh" && write.name == "layer" && write.value.toDouble(-1) == 0);
+    check(written, "the object's new layers are recorded as a mask");
 }
 
 // Tracked heads: scripts are told where tracking put them, and objects below follow.
@@ -779,6 +1146,61 @@ static void lookAts()
     check(near(seen.at(0), 0) && near(seen.at(1), -1), "with the aim reversed the object faces the other way");
 }
 
+// A ScreenTransform carries a point between its own rectangle, its parent's and the screen's;
+// a script moving its rectangle changes where the picture is drawn.
+static void screenTransforms()
+{
+    const auto screenTransform = [](const char *uid, double left, double right, double bottom, double top,
+                                    double offLeft = 0, double offRight = 0, double offBottom = 0, double offTop = 0) {
+        return item({val("uid", uid), val("type", "Component.ScreenTransform"), val("isenabled", true),
+                     grp("anchors", {val("left", left), val("right", right), val("bottom", bottom), val("top", top)}),
+                     grp("offsets", {val("left", offLeft), val("right", offRight), val("bottom", offBottom), val("top", offTop)}),
+                     val("scale", QJsonArray{1, 1, 1})});
+    };
+    const QJsonObject button = object("o:button", "Button",
+                                      {screenTransform("c:button", -0.5, 0.5, -0.5, 0.5, 1, 1, -1, -1),
+                                       scriptComponent("c:st", "s:st", {}, {input("picture", "Component.Image", "c:image")})});
+    const QJsonObject panel = object("o:panel", "Panel", {screenTransform("c:panel", -1, 1, -1, 1)}, {button});
+    // An orthographic camera of size 20: one world unit of offset is 2/20 of the screen's
+    // height and 2/(20*16/9) of its width.
+    const QJsonObject ortho = object("o:ortho", "Orthographic Camera",
+                                     {item({val("uid", "c:ortho"), val("type", "Component.Camera"), val("isenabled", true),
+                                            val("cameratype", 1), val("size", 20)})}, {panel});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({ortho}), sources, 0, error), "a script with a ScreenTransform starts");
+    const auto *screenSeen = find(host.result(), "screenSeen");
+    const auto *localSeen = find(host.result(), "localSeen");
+    const auto *worldSeen = find(host.result(), "worldSeen");
+    const auto *parentSeen = find(host.result(), "parentSeen");
+    const auto near = [](const QJsonValue &value, double want) { return std::abs(value.toDouble(99) - want) < 1e-6; };
+    check(screenSeen && near(screenSeen->value.toArray().at(0), 0.55625) && near(screenSeen->value.toArray().at(1), -0.1),
+          "a local point on the rectangle's right edge is where its offsets put it");
+    check(localSeen && near(localSeen->value.toArray().at(0), 0.8875) && near(localSeen->value.toArray().at(1), 0.7),
+          "a screen point comes back as the same local point");
+    check(worldSeen && near(worldSeen->value.toArray().at(0), 0.05625) && near(worldSeen->value.toArray().at(1), 0.4),
+          "a local point becomes the world point the popup script moves to");
+    check(parentSeen && near(parentSeen->value.toArray().at(0), 0.5) && near(parentSeen->value.toArray().at(1), 0.25),
+          "a screen point in the parent's rectangle is where the button's anchors go");
+    LensScriptResult result = host.result();
+    const LensSceneWrites edits = scriptSceneWrites(result);
+    const auto anchors = edits.fields.value("c:button").value("anchors").toObject().value("children").toArray();
+    if (anchors.size() != 4) {
+        for (const auto &write : result.writes)
+            fprintf(stderr, "write %s %s %s %s\n", qPrintable(write.kind), qPrintable(write.target), qPrintable(write.type), qPrintable(write.name));
+        fprintf(stderr, "fields keys: %s\n", qPrintable(QStringList(edits.fields.keys()).join(",")));
+    }
+    check(anchors.size() == 4, "a moved rectangle reaches the scene");
+    for (const auto &field : anchors) {
+        const auto node = field.toObject();
+        const QString name = node.value("name").toString();
+        // Moving the rectangle's middle keeps the anchors' size: one by one. The
+        // offsets are a separate part of the rectangle and are not moved.
+        const double want = name == "left" ? 0 : name == "right" ? 1 : name == "bottom" ? -0.25 : 0.75;
+        check(near(node.value("value"), want), "the rectangle's edges are the moved ones");
+    }
+}
+
 int main()
 {
     decoding();
@@ -788,13 +1210,25 @@ int main()
     sceneWrites();
     transformWrites();
     createdThings();
+    madeHead();
+    lipsFix();
+    layerSets();
     sharedAndLater();
     madeCameras();
     boundEvents();
     animationClips();
+    oldForms();
+    olderApis();
+    prefabInstances();
+    meshControl();
+    scriptMeshes();
+    proceduralTextures();
+    mlPlaceholders();
+    libraryOrder();
     faceEvents();
     trackedHeads();
     lookAts();
+    screenTransforms();
     if (failures)
         return 1;
     puts("script host tests passed");

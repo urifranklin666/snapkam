@@ -1,4 +1,6 @@
+#include <functional>
 #include "lensmaterial.h"
+#include "prefabrecords.h"
 #include "lenshair.h"
 #include "lensmesh.h"
 #include <QQuaternion>
@@ -8,6 +10,7 @@
 #include "sceneaccess.h"
 #include "scenerecords.h"
 
+#include <QDir>
 #include <QHash>
 #include <QtEndian>
 #include <algorithm>
@@ -18,9 +21,22 @@ using namespace scene;
 namespace {
 
 // "//system//shaders/uber.glsl" and "/Files/File1.png" both name archive members.
+// Nested asset packs write a path such as "pack/uuid/../uuid/Files/File1.mesh",
+// so "." and ".." are resolved here.
 QByteArray memberName(const QString &path)
 {
-    return path.split('/', Qt::SkipEmptyParts).join('/').toUtf8();
+    QStringList parts;
+    for (const QString &part : path.split('/', Qt::SkipEmptyParts)) {
+        if (part == ".")
+            continue;
+        if (part == "..") {
+            if (!parts.isEmpty())
+                parts.removeLast();
+            continue;
+        }
+        parts.append(part);
+    }
+    return parts.join('/').toUtf8();
 }
 
 // PVR version 3 container holding ETC2 RGB (22) or ETC2 RGBA (23), the only
@@ -66,6 +82,7 @@ struct Assets {
     QSet<QString> placedObjects;               // objects that tracking or the like places, themselves or from above, by UID
     QHash<QString, QJsonArray> hairColliders;  // and the components themselves
     QHash<QString, QVector3D> hairGravity;     // what scripts set, by HairVisual component UID
+    QHash<QString, std::shared_ptr<GpuMesh3D>> scriptMeshes; // meshes scripts built, by mesh asset UID
 };
 
 bool loadTextureFile(const QByteArray &zip, const QJsonArray &provider, GpuTexture &texture, QString &error,
@@ -187,6 +204,8 @@ bool resolveTexture(const QByteArray &zip, const Assets &assets, const QJsonArra
     // A mask made from the camera frame (the background, the body, a garment): the renderer supplies it.
     if (type == "Provider.SegmentationTextureProvider") {
         texture.segmentation = value(provider, "selectedMask");
+        if (field(provider, "featheringEnabled").value("value").toBool(false))
+            texture.segmentationFeather = float(field(provider, "featherSharpness").value("value").toDouble(0.5));
         return true;
     }
     if (type == "Provider.AnimatedTextureFileProvider") {
@@ -213,8 +232,12 @@ struct Overrides {
 // `emptySlots` lets a texture property without an asset pass (3D materials
 // list every slot their shader could use); otherwise it fails the pass, as an
 // effect that names a texture it does not have is not drawn.
+// `blankForMissing` gives a post effect's empty sampler a plain white picture
+// instead of failing the pass: a post-effect graph often lists a slot its
+// author left unassigned (Lens 53298900875's Analog TV "ScanlinesTexture" and
+// "distortionTexture" are both empty), and the original client still draws it.
 bool resolvePass(const QByteArray &zip, const Assets &assets, const QJsonArray &pass, GpuPass &out, QString &error,
-                 const Overrides &overrides = {}, bool emptySlots = false)
+                 const Overrides &overrides = {}, bool emptySlots = false, bool blankForMissing = false)
 {
     const auto provider = group(pass, "provider");
     const auto name = memberName(filePath(provider));
@@ -258,33 +281,74 @@ bool resolvePass(const QByteArray &zip, const Assets &assets, const QJsonArray &
             // A slot the material lists but leaves empty: nothing to bind. The
             // shader does not sample it unless a define says so, and if it does
             // the sampler shows up among the unset uniforms.
-            if (emptySlots && !assets.byUid.contains(uid))
+            if (emptySlots && !assets.byUid.contains(uid)) {
+                // A slot the material lists but leaves empty. A shader that samples it
+                // sees the client's default white texture; one that does not gets
+                // nothing, as before.
+                if (out.shader.contains("sampler2D " + propertyName.toUtf8())) {
+                    texture.image = QImage(1, 1, QImage::Format_RGBA8888);
+                    texture.image.fill(Qt::white);
+                    out.textures.append(texture);
+                }
                 continue;
+            }
+            // A post effect's unassigned slot samples as a plain white picture,
+            // which is what the desktop client shows for one (nothing to distort,
+            // no scanlines in the overlay). Before, the whole effect was skipped.
+            if (blankForMissing && (uid.isEmpty() || uid == "-1:-1" || !assets.byUid.contains(uid))) {
+                texture.image = QImage(1, 1, QImage::Format_RGBA8888);
+                texture.image.fill(Qt::white);
+                out.textures.append(texture);
+                continue;
+            }
             if (!resolveTexture(zip, assets, property, uid, texture, error))
                 return false;
+            // An animated texture is a sheet with one frame named. The pass gets
+            // either the frame's UV transform, or, for a shader that computes its
+            // own coordinates, a picture of that frame alone.
             if (!texture.region.isEmpty()) {
-                // The engine's shaders pick an atlas frame with a per-texture UV transform.
                 const std::string id = propertyName.toStdString();
                 // Shaders name the hook themselves, or get it from the engine's
                 // DECLARE_TEXTURE macro (std_texture.glsl), which uber.glsl uses.
-                if (!out.shader.contains(QByteArray("SC_USE_UV_TRANSFORM_") + propertyName.toUtf8()) &&
-                    !out.shader.contains(QByteArray("DECLARE_TEXTURE(") + propertyName.toUtf8() + ")")) {
+                const bool takesTransform = out.shader.contains(QByteArray("SC_USE_UV_TRANSFORM_") + propertyName.toUtf8()) ||
+                                            out.shader.contains(QByteArray("DECLARE_TEXTURE(") + propertyName.toUtf8() + ")");
+                if (!takesTransform && texture.compressedLevels.isEmpty()) {
+                    // A shader that computes its own coordinates (a colour lookup
+                    // table, Lens 48827730875) cannot be given a UV transform. It
+                    // gets the one frame as a picture of its own instead, which is
+                    // what the original client's animated texture is to it.
+                    const QImage &sheet = texture.image;
+                    const QRectF r = texture.region;
+                    const QRect crop(qRound(r.x() * sheet.width()), qRound((1 - r.y() - r.height()) * sheet.height()),
+                                     qRound(r.width() * sheet.width()), qRound(r.height() * sheet.height()));
+                    if (!crop.isEmpty()) {
+                        texture.image = sheet.copy(crop.intersected(sheet.rect()));
+                        texture.region = {};
+                        if (const QString folder = qEnvironmentVariable("SNAPCAM_DUMP_TEXTURES"); !folder.isEmpty()) {
+                            static int dumped = 0;
+                            texture.image.save(QDir(folder).filePath(QString("%1-%2.png").arg(++dumped).arg(texture.name)));
+                        }
+                    }
+                }
+                if (!texture.region.isEmpty() && !takesTransform) {
                     error = QStringLiteral("Shader %1 has no UV transform for animated texture %2.").arg(out.label, propertyName);
                     return false;
                 }
-                const auto define = [&](const std::string &name, const std::string &value) {
-                    if (std::none_of(out.defines.cbegin(), out.defines.cend(),
-                                     [&](const auto &entry) { return entry.first == name; }))
-                        out.defines.push_back({name, value});
-                };
-                // Software wrap keeps coordinates inside the frame before the transform.
-                define("SC_USE_UV_TRANSFORM_" + id, "true");
-                define("SC_SOFTWARE_WRAP_MODE_U_" + id, std::to_string(std::clamp(texture.wrapU, 0, 2)));
-                define("SC_SOFTWARE_WRAP_MODE_V_" + id, std::to_string(std::clamp(texture.wrapV, 0, 2)));
-                define("SC_USE_UV_MIN_MAX_" + id, "false");
-                const QRectF r = texture.region;
-                out.uniforms.append({propertyName + "Transform",
-                                     {float(r.width()), 0, 0, 0, float(r.height()), 0, float(r.x()), float(r.y()), 1}});
+                if (!texture.region.isEmpty()) {
+                    const auto define = [&](const std::string &name, const std::string &value) {
+                        if (std::none_of(out.defines.cbegin(), out.defines.cend(),
+                                         [&](const auto &entry) { return entry.first == name; }))
+                            out.defines.push_back({name, value});
+                    };
+                    // Software wrap keeps coordinates inside the frame before the transform.
+                    define("SC_USE_UV_TRANSFORM_" + id, "true");
+                    define("SC_SOFTWARE_WRAP_MODE_U_" + id, std::to_string(std::clamp(texture.wrapU, 0, 2)));
+                    define("SC_SOFTWARE_WRAP_MODE_V_" + id, std::to_string(std::clamp(texture.wrapV, 0, 2)));
+                    define("SC_USE_UV_MIN_MAX_" + id, "false");
+                    const QRectF r = texture.region;
+                    out.uniforms.append({propertyName + "Transform",
+                                         {float(r.width()), 0, 0, 0, float(r.height()), 0, float(r.x()), float(r.y()), 1}});
+                }
             }
             out.textures.append(texture);
             continue;
@@ -342,7 +406,7 @@ void collect(const QByteArray &zip, const Assets &assets, const QJsonArray &obje
                 for (const auto &passEntry : group(material, "passes")) {
                     GpuPass pass;
                     if (!resolvePass(zip, assets, passEntry.toObject().value("children").toArray(), pass,
-                                     effect.problem)) {
+                                     effect.problem, {}, false, true)) {
                         effect.passes.clear();
                         break;
                     }
@@ -411,6 +475,73 @@ std::shared_ptr<GpuMesh3D> spriteQuad(bool flipX, bool flipY, float height, floa
     }
     mesh->indices << 0 << 1 << 2 << 2 << 1 << 3;
     return mesh;
+}
+
+// A mesh a script built with MeshBuilder, in the layout stored meshes are drawn from. The
+// script names its attributes: position (3), normal (3), tangent (3 or 4), texture0 and
+// texture1 (2 each), color (4); others are passed over. Triangles and triangle strips only,
+// and no more vertices than 16-bit indices reach. Null when the data does not make a mesh.
+std::shared_ptr<GpuMesh3D> scriptMesh(const QJsonObject &built)
+{
+    struct Part {
+        QString name;
+        int at, size;
+    };
+    QList<Part> parts;
+    int stride = 0;
+    for (const auto &entry : built.value("attributes").toArray()) {
+        const int size = entry.toObject().value("components").toInt(0);
+        if (size <= 0 || size > 16)
+            return nullptr;
+        parts.append({entry.toObject().value("name").toString(), stride, size});
+        stride += size;
+    }
+    const QJsonArray values = built.value("vertices").toArray(), stored = built.value("indices").toArray();
+    const int topology = built.value("topology").toInt(0);
+    const qsizetype count = stride > 0 ? values.size() / stride : 0;
+    if (count < 3 || count > 65535 || topology > 1)
+        return nullptr;
+    const auto part = [&](const char *name) -> const Part * {
+        for (const Part &candidate : parts)
+            if (candidate.name == QLatin1String(name))
+                return &candidate;
+        return nullptr;
+    };
+    const Part *position = part("position"), *normal = part("normal"), *tangent = part("tangent"), *uv0 = part("texture0"),
+               *uv1 = part("texture1"), *color = part("color");
+    if (!position || position->size < 2)
+        return nullptr;
+    auto mesh = std::make_shared<GpuMesh3D>();
+    for (qsizetype v = 0; v < count; ++v) {
+        const auto at = [&](const Part *from, int i, float fallback) {
+            return from && i < from->size ? float(values.at(v * stride + from->at + i).toDouble(fallback)) : fallback;
+        };
+        mesh->vertices << at(position, 0, 0) << at(position, 1, 0) << at(position, 2, 0) << 1
+                       << at(normal, 0, 0) << at(normal, 1, 0) << at(normal, 2, 1)
+                       << at(tangent, 0, 1) << at(tangent, 1, 0) << at(tangent, 2, 0) << at(tangent, 3, 1)
+                       << at(uv0, 0, 0) << at(uv0, 1, 0) << at(uv1 ? uv1 : uv0, 0, 0) << at(uv1 ? uv1 : uv0, 1, 0);
+        if (color)
+            mesh->colors << at(color, 0, 1) << at(color, 1, 1) << at(color, 2, 1) << at(color, 3, 1);
+    }
+    QList<quint16> indices;
+    for (const auto &entry : stored) {
+        const int index = entry.toInt(-1);
+        if (index < 0 || index >= count)
+            return nullptr;
+        indices.append(quint16(index));
+    }
+    if (topology == 1) { // a strip: each further index makes a triangle with the two before it
+        for (qsizetype i = 2; i < indices.size(); ++i) {
+            if (i % 2 == 0)
+                mesh->indices << indices[i - 2] << indices[i - 1] << indices[i];
+            else
+                mesh->indices << indices[i - 1] << indices[i - 2] << indices[i];
+        }
+    } else {
+        indices.resize(indices.size() - indices.size() % 3);
+        mesh->indices = indices;
+    }
+    return mesh->indices.isEmpty() ? nullptr : mesh;
 }
 
 // SNAPCAM_HAIR_PLACE=old puts wigs by the earlier, fitted rule, for comparing.
@@ -558,11 +689,13 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                     here.attachWeight[i] =
                         float(field(component, QStringLiteral("attachedBarycentricVertexWeight%1").arg(i)).value("value").toDouble(0));
                 }
-                // 4 and 5: the middles of the eyeballs (the renderer needs the client's face mesh files for them).
-                // A Head that hangs under no camera is not drawn by the original (Lens 49171090876).
-                // SNAPCAM_LOOSE_HEADS=1 draws them all the same, for comparing with captures.
-                static const bool looseHeads = qEnvironmentVariableIntValue("SNAPCAM_LOOSE_HEADS");
-                here.headProblem = !here.underCamera && !looseHeads ? QStringLiteral("Its Head is not under a camera.")
+                // A Head that hangs under no camera is placed by tracking like any other:
+                // the 3D hats and hair of a head binding are drawn (Lens 49171090876's
+                // loose head draws its hat, 13.50 to 12.56 against the original). The
+                // strict rule that skipped every loose head is kept as a switch for
+                // comparing: SNAPCAM_HIDE_LOOSE_HEADS=1.
+                static const bool hideLooseHeads = qEnvironmentVariableIntValue("SNAPCAM_HIDE_LOOSE_HEADS");
+                here.headProblem = hideLooseHeads && !here.underCamera ? QStringLiteral("Its Head is not under a camera.")
                                    : here.attachment == 0 || here.attachment == 2 || here.attachment == 4 || here.attachment == 5
                                        ? QString()
                                        : QStringLiteral("Head attachment point %1 is not supported.").arg(here.attachment);
@@ -742,11 +875,12 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                 }
                 // **Fitted, not understood.** With the rule above every wig sits low: its crown is at the
                 // hairline where the original's covers the top of the head. Raising all of them by the
-                // same three units (in the head's space) brings the nine captured hair Lenses nearest
-                // their originals (128.6 to 121.5; five units 127.6, seven 130.7), and the same figure
-                // came out before the wearer's hair was hidden. Nothing in the scenes accounts for it.
+                // same two units (in the head's space) brings the fourteen captured hair Lenses nearest
+                // their originals (summed scores: none 181.1, one 172.9, two 170.2, three 174.2, four
+                // 180.7). Three units fitted best while the head occluder still hid the hair behind its
+                // outline (see lensshader.cpp, depth buffer mode). Nothing in the scenes accounts for it.
                 // SNAPCAM_HAIR_LIFT sets another height, 0 for the rule alone.
-                static const float hairLift = qEnvironmentVariable("SNAPCAM_HAIR_LIFT", "3").toFloat();
+                static const float hairLift = qEnvironmentVariable("SNAPCAM_HAIR_LIFT", "2").toFloat();
                 static const QVector3D nudge(qEnvironmentVariable("SNAPCAM_HAIR_X", "0").toFloat(), qEnvironmentVariable("SNAPCAM_HAIR_Y", "0").toFloat(),
                                              qEnvironmentVariable("SNAPCAM_HAIR_Z", "0").toFloat());
                 for (auto &curve : curves)
@@ -754,7 +888,9 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                         point = toObject.map(point) + (oldHairPlace() ? here.toHead.inverted().mapVector(nudge) : nudge + QVector3D(0, hairLift, 0));
                 // Hair with no stiffness at all is drawn by its author as straight rays and gets
                 // its whole shape from the simulation, which this engine has not. Drawn from the
-                // rays it is a sea urchin (Lens 59477390881), so it is left out.
+                // rays it is a sea urchin (Lens 59477390881), so it is left out. A minimum
+                // stiffness made 59919690880's hair appear but took its score from 8.06 to 8.36,
+                // so it is not used.
                 if (settings.bendStiffness <= 0)
                     meshProblem = QStringLiteral("Its shape comes entirely from the hair simulation, which is not supported.");
                 else
@@ -768,6 +904,8 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                 // A sprite keeps these in its plane, an Image on itself.
                 spriteFlipX = field(flatImage ? component : plane, "flipX").value("value").toBool(false);
                 spriteFlipY = field(flatImage ? component : plane, "flipY").value("value").toBool(false);
+            } else if (meshProblem.isEmpty() && assets.scriptMeshes.contains(value(group(component, "mesh"), "uid"))) {
+                mesh = assets.scriptMeshes.value(value(group(component, "mesh"), "uid")); // built by a script
             } else if (meshProblem.isEmpty()) {
                 const auto meshAsset = assets.byUid.value(value(group(component, "mesh"), "uid"));
                 const QString provider = value(group(meshAsset, "provider"), "type");
@@ -862,7 +1000,8 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                 for (const auto &passEntry : group(material, "passes")) {
                     GpuPass pass;
                     QString passProblem;
-                    if (!resolvePass(zip, assets, passEntry.toObject().value("children").toArray(), pass, passProblem, {}, true)) {
+                    if (!resolvePass(zip, assets, passEntry.toObject().value("children").toArray(), pass, passProblem, {}, true,
+                                     hair)) {
                         if (effect.problem.isEmpty())
                             effect.problem = passProblem;
                         effect.passes.clear();
@@ -907,8 +1046,11 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                             break;
                         }
                         // The ribbons' width and taper are the component's; the material stores zeros for them.
+                        static const float widthScale = qEnvironmentVariable("SNAPCAM_HAIR_WIDTH", "1").toFloat();
                         for (const char *name : {"strandWidth", "strandTaper"}) {
-                            const float fromComponent = float(field(component, name).value("value").toDouble(name[6] == 'W' ? 0.6 : 1));
+                            float fromComponent = float(field(component, name).value("value").toDouble(name[6] == 'W' ? 0.6 : 1));
+                            if (name[6] == 'W')
+                                fromComponent *= widthScale;
                             bool found = false;
                             for (GpuUniform &uniform : pass.uniforms)
                                 if (uniform.name == name) {
@@ -1081,10 +1223,13 @@ void collectBodyTracked(const QJsonArray &objects, const QHash<QString, QString>
             if (value(component, "type") == "Component.ObjectTracking3D" && field(component, "isenabled").value("value").toBool(true) &&
                 assetTypes.value(value(group(component, "trackingAsset"), "uid")) == "Asset.BodyTrackingAsset")
                 here = true;
-            // The 2D tracker set to a hand: no hand is tracked here, and without one the original shows nothing
-            // of what the tracker carries (Lens 55773860888: a picture under it stays hidden).
+            // The 2D tracker follows a hand, a pet or another object its model finds. None of those is tracked
+            // here, and without one the original shows nothing of what the tracker carries (Lens 55773860888:
+            // a picture under a hand tracker stays hidden; the pet template's trackers, label "pet", likewise).
+            // SNAPCAM_OBJECT_TRACKING_HANDS_ONLY=1 keeps the older rule, which hid only what follows a hand.
+            static const bool handsOnly = qEnvironmentVariableIntValue("SNAPCAM_OBJECT_TRACKING_HANDS_ONLY");
             if (value(component, "type") == "Component.ObjectTracking" && field(component, "isenabled").value("value").toBool(true) &&
-                value(component, "attachObjectLabel") == "Hand")
+                (!handsOnly || value(component, "attachObjectLabel") == "Hand"))
                 here = true;
         }
         if (here)
@@ -1329,16 +1474,20 @@ void collectImages(const QByteArray &zip, const Assets &assets, const QJsonArray
             if (shifted && unit.isEmpty())
                 problem = QStringLiteral("ScreenTransform offsets are not supported without an orthographic camera.");
             // The transform's own turn (about the view axis) and scale act about the
-            // rectangle's middle. They are applied to this object's own Image; what
-            // they would do to objects below it is not followed.
+            // rectangle's middle. The scale is carried down to the objects below it
+            // (a popup's fill shrinks with the popup); the turn is not.
             const auto turn = field(transform, "rotatequat").value("value").toArray();
             const auto scale = field(transform, "scale").value("value").toArray();
             if (turn.size() == 4 && (std::abs(turn.at(0).toDouble()) > 1e-4 || std::abs(turn.at(1).toDouble()) > 1e-4))
                 problem = QStringLiteral("A ScreenTransform turned out of the screen's plane is not supported.");
             else if (turn.size() == 4)
                 ownRotation = 2 * std::atan2(turn.at(2).toDouble(), turn.at(3).toDouble());
-            if (scale.size() >= 2)
-                ownScale = QSizeF(scale.at(0).toDouble(1), scale.at(1).toDouble(1));
+            if (scale.size() >= 2) {
+                // A stored null is a scale that was never set (a tween's first value):
+                // it means zero here, not the default one (Lens 53372960875's popup).
+                const auto side = [](const QJsonValue &value) { return value.isNull() ? 0.0 : value.toDouble(1); };
+                ownScale = QSizeF(side(scale.at(0)), side(scale.at(1)));
+            }
             rect = screenTransformRect(parent, number(anchors, "left"), number(anchors, "right"),
                                        number(anchors, "bottom"), number(anchors, "top"));
             if (shifted && !unit.isEmpty()) {
@@ -1349,7 +1498,14 @@ void collectImages(const QByteArray &zip, const Assets &assets, const QJsonArray
                              top = rect.bottom() + number(offsets, "top") * unit.height();
                 rect = QRectF(QPointF(left, bottom), QPointF(right, top));
             }
+            if (qEnvironmentVariableIsSet("SNAPCAM_UI_REPORT"))
+                fprintf(stderr, "ui %s scale(%.3f %.3f) rect(%.3f %.3f %.3f %.3f)\n", qPrintable(value(object, "name")),
+                        ownScale.width(), ownScale.height(), rect.left(), rect.right(), rect.bottom(), rect.top());
         }
+        // A rectangle scaled to nothing hides its object and everything below it, however
+        // the children's own anchors and offsets would place them (a popup shrunk to zero).
+        if (!transform.isEmpty() && screen && (ownScale.width() == 0 || ownScale.height() == 0))
+            continue;
         for (const auto &componentEntry : group(object, "components")) {
             const auto component = componentEntry.toObject().value("children").toArray();
             if (value(component, "type") != "Component.Image" || transform.isEmpty() || !screen ||
@@ -1500,7 +1656,13 @@ void collectImages(const QByteArray &zip, const Assets &assets, const QJsonArray
                 effects.append(effect);
             }
         }
-        collectImages(zip, assets, group(object, "children"), rect, screen, false, effects, unit);
+        // Below a scaled ScreenTransform, objects sit in the scaled rectangle.
+        QRectF below = rect;
+        if (ownScale.width() != 1 || ownScale.height() != 1)
+            below = QRectF(rect.center().x() - rect.width() * ownScale.width() / 2,
+                           rect.center().y() - rect.height() * ownScale.height() / 2,
+                           rect.width() * ownScale.width(), rect.height() * ownScale.height());
+        collectImages(zip, assets, group(object, "children"), below, screen, false, effects, unit);
     }
 }
 
@@ -1707,7 +1869,10 @@ QJsonArray withEnabledStates(const QJsonArray &objects, const QHash<QString, boo
 // nothing here.
 bool isHintObject(const QString &name)
 {
-    return name.endsWith(" Hint") || name == "TrackingHint" || name == "Hint" || name == "UI Panel" || name == "UI Color Picker";
+    // A Lens's touch controls (a "UI Panel" with a colour picker) are not hints: the
+    // original desktop client draws them (Lens 53372960875's hue bar is in its picture),
+    // and drawing them is what the scripts that move them are for.
+    return name.endsWith(" Hint") || name == "TrackingHint" || name == "Hint";
 }
 
 QJsonArray withoutHints(const QJsonArray &objects, int *hidden)
@@ -1739,7 +1904,158 @@ QJsonArray withoutHints(const QJsonArray &objects, int *hidden)
     return out;
 }
 
-QJsonArray withSceneEdits(const QJsonArray &objects, const LensSceneWrites &writes, bool top)
+// The scene object with this UID, anywhere in `objects`; empty when there is none.
+QJsonObject sceneObjectByUid(const QJsonArray &objects, const QString &uid)
+{
+    for (const auto &entry : objects) {
+        const QJsonArray fields = entry.toObject().value("children").toArray();
+        if (value(fields, "uid") == uid)
+            return entry.toObject();
+        const QJsonObject below = sceneObjectByUid(group(fields, "children"), uid);
+        if (!below.isEmpty())
+            return below;
+    }
+    return {};
+}
+
+// A copy of a stored value in which every UID of the copied subtree is the copy's own, so
+// that what points inside the subtree (a script's input, a LookAt's target) points inside the copy.
+QJsonValue withCopiedUids(const QJsonValue &stored, const QHash<QString, QString> &uids)
+{
+    if (stored.isString()) {
+        const auto found = uids.constFind(stored.toString());
+        return found == uids.constEnd() ? stored : QJsonValue(*found);
+    }
+    if (stored.isArray()) {
+        QJsonArray out;
+        for (const auto &entry : stored.toArray())
+            out.append(withCopiedUids(entry, uids));
+        return out;
+    }
+    if (stored.isObject()) {
+        QJsonObject out = stored.toObject();
+        for (const char *key : {"value", "children"})
+            if (out.contains(QLatin1String(key)))
+                out.insert(QLatin1String(key), withCopiedUids(out.value(QLatin1String(key)), uids));
+        return out;
+    }
+    return stored;
+}
+
+// An object or component of a copy that the script host gave no UID of its own gets one from
+// the copy's root, so that no two things in the scene share a UID.
+QJsonObject withOwnUids(QJsonObject object, const QString &root, const QSet<QString> &given)
+{
+    QJsonArray fields = object.value("children").toArray();
+    for (qsizetype i = 0; i < fields.size(); ++i) {
+        QJsonObject node = fields.at(i).toObject();
+        const QString name = node.value("name").toString();
+        if (name == "uid" && !given.contains(node.value("value").toString())) {
+            node.insert("value", root + '/' + node.value("value").toString());
+            fields.replace(i, node);
+        } else if (name == "components" || name == "children") {
+            QJsonArray below;
+            for (const auto &entry : node.value("children").toArray())
+                below.append(withOwnUids(entry.toObject(), root, given));
+            node.insert("children", below);
+            fields.replace(i, node);
+        }
+    }
+    object.insert("children", fields);
+    return object;
+}
+
+// `objects` with `added` as the last child of the object `owner`. `placed` says whether the owner was found.
+QJsonArray withChild(const QJsonArray &objects, const QString &owner, const QJsonObject &added, bool &placed)
+{
+    QJsonArray out;
+    for (const auto &entry : objects) {
+        QJsonObject object = entry.toObject();
+        if (!placed) {
+            QJsonArray fields = object.value("children").toArray();
+            const bool here = value(fields, "uid") == owner;
+            bool hasChildren = false;
+            for (qsizetype i = 0; i < fields.size() && !placed; ++i) {
+                QJsonObject node = fields.at(i).toObject();
+                if (node.value("name") != "children")
+                    continue;
+                hasChildren = true;
+                QJsonArray below = node.value("children").toArray();
+                if (here) {
+                    below.append(added);
+                    placed = true;
+                } else {
+                    below = withChild(below, owner, added, placed);
+                }
+                node.insert("children", below);
+                fields.replace(i, node);
+            }
+            if (here && !hasChildren) {
+                fields.append(QJsonObject{{"name", "children"}, {"children", QJsonArray{added}}});
+                placed = true;
+            }
+            object.insert("children", fields);
+        }
+        out.append(object);
+    }
+    return out;
+}
+
+// The scene with the subtrees scripts copied: a scene object's (copyWholeHierarchy and the
+// like) or a prefab asset's (instantiate). Each copy gets the UIDs the script host gave it and
+// hangs under its owner, or at the top of the scene when the owner is not there. A copy of
+// something the scene does not have is left out; its root is then made as an empty object.
+QJsonArray withGrafts(QJsonArray records, const QByteArray &sceneTail, const LensSceneWrites &writes, QSet<QString> &grafted)
+{
+    qsizetype objectsAt = -1;
+    QJsonArray objects, assets;
+    for (qsizetype i = 0; i < records.size(); ++i) {
+        const QJsonObject node = records.at(i).toObject();
+        if (node.value("name") == "sceneobjects") {
+            objectsAt = i;
+            objects = node.value("children").toArray();
+        } else if (node.value("name") == "assets") {
+            assets = node.value("children").toArray();
+        }
+    }
+    if (objectsAt < 0)
+        return records;
+    for (const auto &graft : writes.grafts) {
+        QJsonObject source = sceneObjectByUid(objects, graft.source);
+        if (source.isEmpty()) {
+            for (const auto &entry : std::as_const(assets)) {
+                const QJsonArray asset = entry.toObject().value("children").toArray();
+                const QString type = value(asset, "type");
+                if (value(asset, "uid") != graft.source || (type != "Asset.ObjectPrefab" && type != "Asset.Prefab"))
+                    continue;
+                QString problem;
+                // The prefab's records lie in the scene's tail, which is all that is kept of the file.
+                const QJsonArray fields = decodePrefabRecords(sceneTail, 0, field(asset, "data"), problem).value("records").toArray();
+                if (!value(fields, "uid").isEmpty())
+                    source = QJsonObject{{"name", ""}, {"children", fields}};
+                break;
+            }
+        }
+        if (source.isEmpty())
+            continue;
+        QHash<QString, QString> uids = graft.uids;
+        uids.insert(value(source.value("children").toArray(), "uid"), graft.uid);
+        const QList<QString> given = uids.values();
+        const QJsonObject copy = withOwnUids(withCopiedUids(source, uids).toObject(), graft.uid, QSet<QString>(given.begin(), given.end()));
+        bool placed = false;
+        if (!graft.owner.isEmpty())
+            objects = withChild(objects, graft.owner, copy, placed);
+        if (!placed)
+            objects.append(copy);
+        grafted.insert(graft.uid);
+    }
+    QJsonObject node = records.at(objectsAt).toObject();
+    node.insert("children", objects);
+    records.replace(objectsAt, node);
+    return records;
+}
+
+QJsonArray withSceneEdits(const QJsonArray &objects, const LensSceneWrites &writes, bool top, const QSet<QString> &grafted = {})
 {
     const auto named = [](const QString &name, const QJsonValue &value) { return QJsonObject{{"name", name}, {"value", value}}; };
     // A field set by a script takes the stored field's place. A layer set as a number replaces the stored mask.
@@ -1797,7 +2113,7 @@ QJsonArray withSceneEdits(const QJsonArray &objects, const LensSceneWrites &writ
     }
     if (top) {
         for (const auto &made : writes.made) {
-            if (made.type != "SceneObject")
+            if (made.type != "SceneObject" || grafted.contains(made.uid)) // a copy's root is in the scene already
                 continue;
             QJsonArray fields{named("uid", made.uid), named("type", "SceneObject"), named("name", made.name), named("layer", 1),
                               named("position", QJsonArray{0, 0, 0}), named("rotation", QJsonArray{0, 0, 0, 1}), named("scale", QJsonArray{1, 1, 1}),
@@ -1838,6 +2154,10 @@ bool readScene(const QByteArray &zip, QJsonArray &records, QList<LensPostEffect>
             cache->sceneTail = sceneTail;
         }
     }
+    // Copies come first: what scripts then set on them is applied as on any stored object.
+    QSet<QString> grafted;
+    if (!writes.grafts.isEmpty())
+        records = withGrafts(records, sceneTail, writes, grafted);
     if (!enabled.isEmpty() || !cameraMasks.isEmpty()) {
         for (qsizetype i = 0; i < records.size(); ++i) {
             auto node = records.at(i).toObject();
@@ -1861,7 +2181,7 @@ bool readScene(const QByteArray &zip, QJsonArray &records, QList<LensPostEffect>
         for (qsizetype i = 0; i < records.size(); ++i) {
             auto node = records.at(i).toObject();
             if (node.value("name") == "sceneobjects") {
-                node.insert("children", withSceneEdits(node.value("children").toArray(), writes, true));
+                node.insert("children", withSceneEdits(node.value("children").toArray(), writes, true, grafted));
                 records.replace(i, node);
             }
             // Textures scripts made (a render target of their own, for one) join the scene's assets.
@@ -1902,6 +2222,9 @@ bool readScene(const QByteArray &zip, QJsonArray &records, QList<LensPostEffect>
     assets.time = time;
     assets.cache = cache;
     assets.hairGravity = writes.hairGravity;
+    for (auto it = writes.scriptMeshes.constBegin(); it != writes.scriptMeshes.constEnd(); ++it)
+        if (const auto built = scriptMesh(it.value()))
+            assets.scriptMeshes.insert(it.key(), built);
     for (const auto &entry : group(records, "assets")) {
         const auto asset = entry.toObject().value("children").toArray();
         const QString uid = value(asset, "uid");
@@ -1965,13 +2288,90 @@ bool resolveLensDraws(const QByteArray &zip, LensDrawList &draws, QString &error
                    &draws.lights, &draws.cameras, &draws.rig, &draws.eyeColorEffects, writes, &draws.heads) ||
         !buildRenderPlan(records, draws.plan, error))
         return false;
+    QString hairModelUid;
     for (const auto &asset : group(records, "assets")) {
         const auto fields = asset.toObject().value("children").toArray();
-        if (value(fields, "type") == "Asset.MLAsset" && value(fields, "name").contains("bald", Qt::CaseInsensitive))
-            draws.hidesHair = true;
         const auto provider = group(fields, "provider");
+        if (value(fields, "type") == "Asset.MLAsset" && value(fields, "name").contains("bald", Qt::CaseInsensitive)) {
+            draws.hidesHair = true;
+            draws.hairModelFile = value(provider, "filename").toUtf8();
+            hairModelUid = value(fields, "uid");
+        }
+        if (value(provider, "type") == "Provider.FaceCropTextureProvider") {
+            // "ahqFCMW" is the name the scene stores for the weight between the eyes and the mouth.
+            draws.faceCropScale = field(provider, "textureScale").value("value").toArray().at(0).toDouble(1.25);
+            draws.faceCropMouthWeight = field(provider, "ahqFCMW").value("value").toDouble(0.1);
+        }
         if (value(provider, "type") == "Provider.SegmentationTextureProvider" && !draws.segmentationKinds.contains(value(provider, "selectedMask")))
             draws.segmentationKinds.append(value(provider, "selectedMask"));
+    }
+    // The "Bald Character" component: a script given the model and a `mode`, which builds the model
+    // component itself and feeds the model's second input by the mode (its Script0.js: hair, brows,
+    // beard, bald are the four places of a one-in-four list; anything else is bald).
+    if (draws.hidesHair) {
+        const std::function<void(const QJsonArray &)> look = [&](const QJsonArray &objects) {
+            for (const auto &entry : objects) {
+                const auto object = entry.toObject().value("children").toArray();
+                for (const auto &componentEntry : group(object, "components")) {
+                    const auto component = componentEntry.toObject().value("children").toArray();
+                    if (value(component, "type") != "Component.ScriptComponent")
+                        continue;
+                    QString modelUid, modeUid;
+                    for (const auto &inputEntry : group(component, "scriptObjects")) {
+                        const auto input = inputEntry.toObject().value("children").toArray();
+                        if (value(input, "name") == "model")
+                            modelUid = value(group(input, "scriptObject"), "uid");
+                        else if (value(input, "name") == "mode")
+                            modeUid = value(group(input, "scriptObject"), "uid");
+                    }
+                    if (modelUid.isEmpty() || modelUid != hairModelUid)
+                        continue;
+                    QString mode;
+                    for (const auto &valueEntry : group(group(component, "valuesManager"), "values")) {
+                        const auto stored = valueEntry.toObject().value("children").toArray();
+                        if (value(stored, "uid") == modeUid)
+                            mode = value(stored, "value");
+                    }
+                    const int place = mode == "hair" ? 0 : mode == "brows" ? 1 : mode == "beard" ? 2 : 3;
+                    draws.hairModelByComponent = true;
+                    draws.hairModelCondition = {0, 0, 0, 0};
+                    draws.hairModelCondition[place] = 1;
+                }
+                look(group(object, "children"));
+            }
+        };
+        look(group(records, "sceneobjects"));
+    }
+    // A Lens that turns its model component off (the hair template does on a slow device, or
+    // when it draws under ten frames a second) shows the wearer's own hair: nothing is hidden.
+    if (draws.hidesHair) {
+        bool any = false, on = false;
+        const std::function<void(const QJsonArray &)> look = [&](const QJsonArray &objects) {
+            for (const auto &entry : objects) {
+                const auto object = entry.toObject().value("children").toArray();
+                const bool objectOn = field(object, "isuserenabled").value("value").toBool(true);
+                for (const auto &componentEntry : group(object, "components")) {
+                    const auto component = componentEntry.toObject().value("children").toArray();
+                    if (value(component, "type") != "Component.MLComponent")
+                        continue;
+                    any = true;
+                    on = on || (objectOn && field(component, "isenabled").value("value").toBool(true));
+                }
+                // Children of an object that is off are off with it; they still count as present.
+                if (objectOn)
+                    look(group(object, "children"));
+                else {
+                    const bool before = on;
+                    look(group(object, "children"));
+                    on = before;
+                }
+            }
+        };
+        look(group(records, "sceneobjects"));
+        if (any && !on) {
+            draws.hidesHair = false;
+            draws.hairModelOff = true;
+        }
     }
     for (const auto &effect : std::as_const(faces))
         draws.faceEffects[effect.component].append(effect);

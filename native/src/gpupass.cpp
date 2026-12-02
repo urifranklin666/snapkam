@@ -5,6 +5,7 @@
 #include <QFile>
 #include <GLES3/gl3.h>
 #include <algorithm>
+#include <array>
 #include <vector>
 
 struct GpuPassRunner::Program {
@@ -125,6 +126,76 @@ GLuint compileStage(GLenum type, const std::string &source, QString &error, bool
 GLint wrapMode(int mode)
 {
     return mode == 1 ? GL_REPEAT : mode == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE;
+}
+
+bool levelGlowPictures = false;
+
+// A picture with no transparency that a Lens adds to the frame (flames, sparks, glows) should
+// be black where nothing glows. Many are only nearly black there, and the leftover shows as a
+// faint box the size of the picture, in the original client as well. When the picture's rim is
+// evenly dark but not black, that level is taken off the whole picture. A picture whose rim is
+// black already, or has something bright on it, is left alone.
+QImage withBlackGround(const QImage &image)
+{
+    if (image.isNull() || image.hasAlphaChannel() || image.width() < 16 || image.height() < 16)
+        return image;
+    QImage pixels = image.convertToFormat(QImage::Format_RGBA8888);
+    const int rim = std::max(2, std::min(pixels.width(), pixels.height()) / 100);
+    std::array<std::array<int, 256>, 3> counts{};
+    int sampled = 0;
+    for (int y = 0; y < pixels.height(); ++y) {
+        const uchar *row = pixels.constScanLine(y);
+        const bool whole = y < rim || y >= pixels.height() - rim;
+        for (int x = 0; x < pixels.width(); ++x) {
+            if (!whole && x >= rim && x < pixels.width() - rim) {
+                x = pixels.width() - rim - 1; // jump over the inside of the row
+                continue;
+            }
+            for (int c = 0; c < 3; ++c)
+                ++counts[size_t(c)][row[x * 4 + c]];
+            ++sampled;
+        }
+    }
+    std::array<int, 3> floor{};
+    int highest = 0;
+    for (int c = 0; c < 3; ++c) {
+        int seen = 0, level = 0;
+        while (level < 255 && seen + counts[size_t(c)][size_t(level)] < sampled * 99 / 100)
+            seen += counts[size_t(c)][size_t(level++)];
+        floor[size_t(c)] = level;
+        highest = std::max(highest, level);
+    }
+    if (highest < 4 || highest > 56)
+        return image;
+    std::array<std::array<uchar, 256>, 3> levelled;
+    for (int c = 0; c < 3; ++c) {
+        const int from = floor[size_t(c)] + 2;
+        for (int v = 0; v < 256; ++v)
+            levelled[size_t(c)][size_t(v)] = uchar(v <= from ? 0 : (v - from) * 255 / (255 - from));
+    }
+    for (int y = 0; y < pixels.height(); ++y) {
+        uchar *row = pixels.scanLine(y);
+        for (int x = 0; x < pixels.width(); ++x)
+            for (int c = 0; c < 3; ++c)
+                row[x * 4 + c] = levelled[size_t(c)][row[x * 4 + c]];
+    }
+    return pixels;
+}
+
+// A segmentation mask's provider can ask for a feathered edge. The original's
+// guided filter is not reproduced; a down/up scale gives the soft edge the
+// material expects, with the sharpness choosing how wide it is.
+QImage featherMask(const QImage &image, float sharpness)
+{
+    if (image.isNull() || sharpness < 0)
+        return image;
+    const float clamped = std::min(1.0f, std::max(0.0f, sharpness));
+    const int factor = std::max(1, int(2.0f + (1.0f - clamped) * 14.0f));
+    if (factor <= 1 || image.width() <= factor || image.height() <= factor)
+        return image;
+    const QSize small(std::max(1, image.width() / factor), std::max(1, image.height() / factor));
+    return image.scaled(small, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                .scaled(image.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
 // Uploads with the bottom row first, the origin the engine's textures use.
@@ -1132,19 +1203,25 @@ bool GpuPassRunner::draw(const QList<GpuPass> &passes, const GpuMesh *mesh, doub
                         } else {
                             // QImage::cacheKey identifies shared pixel data. Compressed data is
                             // hashed, since a pointer could be reused by other content.
-                            const QImage picture = candidate.segmentation.isEmpty() ? candidate.image
-                                                                                   : segmentationMasks.value(candidate.segmentation);
+                            QImage picture = candidate.segmentation.isEmpty() ? candidate.image
+                                                                              : segmentationMasks.value(candidate.segmentation);
+                            if (!candidate.segmentation.isEmpty() && candidate.segmentationFeather > 0)
+                                picture = featherMask(picture, candidate.segmentationFeather);
                             quint64 key = candidate.compressedLevels.isEmpty()
                                               ? quint64(picture.cacheKey())
                                               : quint64(qHash(candidate.compressedLevels.first(), size_t(0x9e3779b9))) ^
                                                     (quint64(candidate.compressedLevels.first().size()) << 32);
+                            // Added to the frame (add, add with alpha, screen): see withBlackGround.
+                            const bool level = levelGlowPictures && candidate.segmentation.isEmpty() && candidate.compressedLevels.isEmpty() &&
+                                               (pass.blendMode == 2 || pass.blendMode == 3 || pass.blendMode == 7);
                             key = key * 31 + quint64(candidate.filter + 4 * candidate.wrapU + 16 * candidate.wrapV +
-                                                     64 * int(candidate.mipmaps) + 128 * int(!candidate.compressedLevels.isEmpty()));
+                                                     64 * int(candidate.mipmaps) + 128 * int(!candidate.compressedLevels.isEmpty()) +
+                                                     256 * int(level) + 512 * int(candidate.segmentationFeather * 100));
                             auto &cached = textureCache[key];
                             if (!cached.texture)
                                 cached.texture = candidate.compressedLevels.isEmpty()
-                                                     ? uploadTexture(picture, candidate.filter, candidate.wrapU,
-                                                                     candidate.wrapV, candidate.mipmaps)
+                                                     ? uploadTexture(level ? withBlackGround(picture) : picture, candidate.filter,
+                                                                     candidate.wrapU, candidate.wrapV, candidate.mipmaps)
                                                      : uploadCompressed(candidate);
                             cached.lastUsed = frameNumber;
                             texture = cached.texture;
@@ -1370,4 +1447,9 @@ QImage GpuPassRunner::runPostEffects(const QImage &image, const QList<GpuPass> &
         return {};
     }
     return endFrame(target, error);
+}
+
+void setLevelGlowPictures(bool on)
+{
+    levelGlowPictures = on;
 }

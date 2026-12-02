@@ -23,6 +23,8 @@ struct GpuTexture {
     // A segmentation mask's kind ("background", "body", "upper_garment" ...) when the picture is
     // not in the archive but made from the camera frame: the runner takes it from `segmentationMasks`.
     QString segmentation;
+    // The provider's feathering: 0 means a hard mask, otherwise its sharpness (0..1).
+    float segmentationFeather = 0;
     QImage image;      // top row first; uploaded bottom row first like the engine
     // ETC2 data from a PVR container, uploaded unchanged (one entry per mip level).
     // When set it replaces `image`. Row order is whatever the file stores.
@@ -103,6 +105,10 @@ struct GpuScene3D {
     GpuTexture envDiffuse, envSpecular;
     float envExposure = 1, envRotation = 0;
 };
+
+// Whether opaque pictures a Lens adds to the frame get an evenly dark rim levelled to black, which
+// takes away the faint box around flames and glows (the original client shows the box). Off unless set.
+void setLevelGlowPictures(bool on);
 
 // Draws material passes as full-screen post effects or screen-space meshes in a headless context.
 class GpuPassRunner {

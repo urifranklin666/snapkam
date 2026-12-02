@@ -1,15 +1,15 @@
 QT += concurrent network quick quickcontrols2 multimedia
 CONFIG += c++17
 TARGET = snapkam
-SOURCES += src/winglighting.cpp src/main.cpp src/lensrenderer.cpp src/colorlut.cpp src/lensarchive.cpp src/lensframe.cpp src/facemesh.cpp src/headmesh.cpp src/headpose.cpp src/facewarp.cpp src/headmeshload.cpp src/eyemesh.cpp src/facetracker.cpp src/scenerecords.cpp src/retouch.cpp
-HEADERS += src/winglighting.h src/renderrows.h src/lensrenderer.h src/colorlut.h src/lensarchive.h src/lensframe.h src/facemesh.h src/facewarp.h src/headmesh.h src/eyemesh.h src/headpose.h src/sceneaccess.h src/facetracker.h src/scenerecords.h src/retouch.h
+SOURCES += src/winglighting.cpp src/main.cpp src/lensrenderer.cpp src/colorlut.cpp src/lensarchive.cpp src/lensframe.cpp src/facemesh.cpp src/headmesh.cpp src/headpose.cpp src/facewarp.cpp src/headmeshload.cpp src/eyemesh.cpp src/facetracker.cpp src/scenerecords.cpp src/prefabrecords.cpp src/retouch.cpp
+HEADERS += src/winglighting.h src/renderrows.h src/lensrenderer.h src/colorlut.h src/lensarchive.h src/lensframe.h src/facemesh.h src/facewarp.h src/headmesh.h src/eyemesh.h src/headpose.h src/sceneaccess.h src/facetracker.h src/scenerecords.h src/prefabrecords.h src/retouch.h
 RESOURCES += src/resources.qrc
 SOURCES += src/lenslink.cpp src/lensmanager.cpp src/effectstage.cpp src/platformpaths.cpp src/resourcefetch.cpp
 HEADERS += src/lenslink.h src/lensmanager.h src/effectstage.h src/platformpaths.h src/resourcefetch.h
 SOURCES += src/shaderpreprocessor.cpp src/lensshader.cpp
 HEADERS += src/shaderpreprocessor.h src/lensshader.h
 SOURCES += src/gpucontext.cpp src/gpupass.cpp src/lensmaterial.cpp src/lensrenderplan.cpp src/lensscript.cpp src/gpulensrenderer.cpp src/segmenter.cpp src/pipehelper.cpp src/candide.cpp src/candidefit.cpp src/lensmesh.cpp src/lensrig.cpp src/facemeshfit.cpp
-HEADERS += src/gpucontext.h src/gpupass.h src/lensmaterial.h src/lensrenderplan.h src/lensscript.h src/lensanimation.h src/gpulensrenderer.h src/segmenter.h src/facetrack.h src/pipehelper.h src/candide.h src/candidefit.h src/lensmesh.h src/facestretch.h src/lensrig.h src/trackedfacemesh.h src/facemeshfit.h src/faceevents.h src/faceinset.h src/lenshair.h src/hairhide.h
+HEADERS += src/gpucontext.h src/gpupass.h src/lensmaterial.h src/lensrenderplan.h src/lensscript.h src/lensanimation.h src/gpulensrenderer.h src/segmenter.h src/facetrack.h src/pipehelper.h src/candide.h src/candidefit.h src/lensmesh.h src/facestretch.h src/lensrig.h src/trackedfacemesh.h src/facemeshfit.h src/faceevents.h src/faceinset.h src/lenshair.h src/hairhide.h src/dnnmodel.h src/baldhead.h
 CONFIG += link_pkgconfig
 PKGCONFIG += libarchive libzstd egl glesv2 duktape
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dnnmodel.h"
 #include "densefacemesh.h"
 #include "candidefit.h"
 #include "faceevents.h"
@@ -16,11 +17,19 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <future>
+#include <memory>
+#include <optional>
 
 // How a Lens is drawn on the GPU. The same settings serve the single-frame
 // command and the live camera path.
 struct GpuLensOptions {
     QString coreResources; // CoreResources.bundle directory
+    // A Lens can carry its own neutral face mesh at FaceMesh/face_mesh_uv.obj;
+    // the studio puts the photo's personalised mesh there.
+    QString faceMeshPath;
+    // A Lens can carry the eye/eye-corner/mouth pieces at FaceMesh/face_mesh_patches.obj.
+    QString facePatchesPath;
     QString faceModel;     // dlib predictor; empty draws no face effects
     // New faces are searched for on a copy scaled down to this width (0 searches
     // the frame as it is). Landmarks are always read from the frame itself.
@@ -48,6 +57,10 @@ struct GpuLensOptions {
     // a non-null answer replaces masks["body"]. Lets a live mask be made while
     // the faces are tracked.
     std::function<QImage()> liveBodyMask;
+    // A live camera: a Lens's own model (the bald head) need not answer for this very frame. The
+    // newest answer there is is used while the next is worked out beside the drawing, so the
+    // model's time is not added to every frame. Off, each new picture waits for its own answer.
+    bool modelsMayLag = false;
     // Material values set by hand, applied after the scripts' own.
     struct Assignment {
         QString material, property;
@@ -115,6 +128,16 @@ private:
     bool prepare(double time, QString &error);
 
     QByteArray archive;
+    // The Lens's bald-head model, read when first wanted; `baldModelProblem` says why it cannot be run.
+    std::shared_ptr<dnn::Model> baldModel = std::make_shared<dnn::Model>();
+    // With modelsMayLag: the newest answers, a face each, and the ones being worked out.
+    QList<dnn::Tensor> baldAnswers;
+    std::future<QList<dnn::Tensor>> baldJob;
+    QString baldModelProblem;
+    bool baldModelRead = false;
+    // The last picture it repainted and what it was made from: a still is repainted once.
+    QImage baldFrom, baldMade;
+    QList<QList<QPointF>> baldFaces;
     GpuLensOptions options;
     GpuPassRunner runner;
     FaceTracker tracker;
@@ -148,10 +171,12 @@ private:
     QList<Resolved> resolvedLists;
     int assigned = 0;
     QHash<QString, std::pair<QVector3D, QQuaternion>> trackedHeads; // by scene object, decided this frame for the scripts at the next
+    std::optional<QList<QList<QPointF>>> trackedFaces; // each face's points from 0 to 1, for the scripts at the next frame
     QList<FaceEventDetector> faceDetectors;        // by face index
     QList<std::pair<QString, int>> faceEventQueue; // decided this frame, for the scripts at the next
     std::mutex tapMutex;
     QList<QPointF> taps; // waiting for the next frame
     GpuLensReport lastReport;
     double scriptMs = 0, resolveMs = 0;
+    double lastScriptTime = -1;
 };

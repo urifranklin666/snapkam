@@ -7,6 +7,7 @@
 #include <QList>
 #include <QQuaternion>
 #include <QVector3D>
+#include <QPointF>
 #include <QString>
 #include <QStringList>
 #include <functional>
@@ -91,6 +92,9 @@ public:
     // position and a rotation in the world. Scripts asking where such an object,
     // or one below it, is get these. An object given once keeps its last place.
     bool setTracked(const QHash<QString, std::pair<QVector3D, QQuaternion>> &places, QString &error);
+    // The faces tracking found in a frame, each as its points on the screen with x and y
+    // from 0 to 1 (y from the top). Heads answer scripts' getFacesCount and getLandmark from these.
+    bool setFaces(const QList<QList<QPointF>> &faces, QString &error);
     // Every script's current status, and every write so far in the order made.
     LensScriptResult &result() { return state; }
 

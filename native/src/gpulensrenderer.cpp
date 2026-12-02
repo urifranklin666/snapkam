@@ -1,7 +1,9 @@
 #include "densefacemesh.h"
 #include "facepointmask.h"
 #include "hairhide.h"
+#include "baldhead.h"
 #include "gpulensrenderer.h"
+#include "prefabrecords.h"
 #include "faceinset.h"
 
 #include "facestretch.h"
@@ -45,8 +47,9 @@ const QVector3D candideToHeadOffset(0, 7.537f, 9.293f);
 // An eyeball's radius and an iris's, in centimetres: the eyeball's from where the client's own
 // eyeball middles sit behind the face mesh's eye patches (1.3), the iris's a usual human one.
 const float eyeballRadius = 1.25f, irisRadius = 0.6f;
-// Lip gap, in Candide units, that is not yet a jaw opening (see where it is used).
-const double jawDeadZone = 0.069;
+// Lip gap, in Candide units, that is not yet a jaw opening (see where it is used). Fitted again on 2 Dec with
+// the face's points settled before they are first reported (0.069 before, fitted on points still settling).
+const double jawDeadZone = 0.0802;
 // How much further the lower lip's attachment point goes than the lips are seen to part (fitted with the dead zone:
 // see "How far the jaw is open" in lens-engine.md).
 const double jawGain = 7.0;
@@ -111,8 +114,17 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
     faceDetectors.clear();
     faceEventQueue.clear();
     trackedHeads.clear();
+    trackedFaces.reset();
     scriptState = {};
     scriptProblem.clear();
+    if (baldJob.valid())
+        baldJob.wait();
+    baldJob = {};
+    baldAnswers.clear();
+    baldModel = std::make_shared<dnn::Model>();
+    baldModelProblem.clear();
+    baldModelRead = false;
+    baldMade = {};
     host.reset();
     if (!runner.init(QDir(options.coreResources).filePath("scenarium"), error))
         return false;
@@ -141,8 +153,15 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
         denseFace = {};
         if (faceMeshModel.isEmpty()) {
             QString denseError;
-            if (loadDenseFaceMesh(QDir(options.coreResources).filePath("FaceMesh/face_mesh_uv.obj"), denseFace, denseError))
-                loadDenseFacePatches(QDir(options.coreResources).filePath("FaceMesh/face_mesh_patches.obj"), denseFace, denseError);
+            const QString faceMesh = options.faceMeshPath.isEmpty()
+                                         ? QDir(options.coreResources).filePath("FaceMesh/face_mesh_uv.obj")
+                                         : options.faceMeshPath;
+            if (loadDenseFaceMesh(faceMesh, denseFace, denseError)) {
+                const QString patches = options.facePatchesPath.isEmpty()
+                                            ? QDir(options.coreResources).filePath("FaceMesh/face_mesh_patches.obj")
+                                            : options.facePatchesPath;
+                loadDenseFacePatches(patches, denseFace, denseError);
+            }
         }
         eyeballs = {};
         QFile eyeballFile(QDir(options.coreResources).filePath("TrackingData/Mesh_V3/EyeballsFitter.bin"));
@@ -158,15 +177,28 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
     }
     if (options.runScripts) {
         QString sceneError;
-        const auto records =
-            decodeSceneRecords(archiveMember(archive, "scene.scn", 16 * 1024 * 1024), sceneError).value("records").toArray();
+        const QByteArray sceneFile = archiveMember(archive, "scene.scn", 16 * 1024 * 1024);
+        const QJsonObject sceneTree = decodeSceneRecords(sceneFile, sceneError);
+        // The scripts are told what each prefab holds, so that instantiate can copy it.
+        const auto records = withPrefabObjects(sceneTree.value("records").toArray(), sceneFile, sceneTree.value("recordEnd").toInteger(-1));
         host = std::make_shared<LensScriptHost>();
         const auto bytes = archive;
         const auto call = [scripts = host, records, bytes, time](QString &problem) {
             return scripts->start(
                 records,
                 [bytes](const QString &path) {
-                    return archiveMember(bytes, path.split('/', Qt::SkipEmptyParts).join('/').toUtf8(), 8 * 1024 * 1024);
+                    QStringList parts;
+                    for (const QString &part : path.split('/', Qt::SkipEmptyParts)) {
+                        if (part == ".")
+                            continue;
+                        if (part == "..") {
+                            if (!parts.isEmpty())
+                                parts.removeLast();
+                            continue;
+                        }
+                        parts.append(part);
+                    }
+                    return archiveMember(bytes, parts.join('/').toUtf8(), 8 * 1024 * 1024);
                 },
                 time, problem);
         };
@@ -213,6 +245,15 @@ bool GpuLensRenderer::prepare(double time, QString &error)
         else
             error.clear();
     }
+    if (host && trackedFaces) {
+        const auto give = [scripts = host, found = *trackedFaces](QString &problem) { return scripts->setFaces(found, problem); };
+        if (guarded(give, error))
+            scriptState = host->result();
+        else if (host)
+            return false;
+        else
+            error.clear();
+    }
     const auto queued = std::exchange(faceEventQueue, {});
     for (const auto &event : queued) {
         if (!host)
@@ -226,7 +267,11 @@ bool GpuLensRenderer::prepare(double time, QString &error)
             error.clear();
     }
     if (host) {
-        const auto call = [scripts = host, time](QString &problem) { return scripts->update(time, 1.0 / 30, problem); };
+        // The time since the frame before, as scripts that count frames a second see it; a
+        // thirtieth for the first frame and wherever time stood still or ran backward.
+        const double step = lastScriptTime >= 0 && time > lastScriptTime ? std::min(time - lastScriptTime, 1.0) : 1.0 / 30;
+        lastScriptTime = time;
+        const auto call = [scripts = host, time, step](QString &problem) { return scripts->update(time, step, problem); };
         if (guarded(call, error))
             scriptState = host->result();
         else if (host)
@@ -351,6 +396,17 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
         }
     }
     out.faces = faces;
+    // Where the faces' points are on the screen, for scripts that ask a head (they get it at the next frame).
+    if (host && trackFaces && frame.width() > 0 && frame.height() > 0) {
+        QList<QList<QPointF>> found;
+        for (const FacePoints &face : std::as_const(faces)) {
+            QList<QPointF> points;
+            for (const QPointF &point : face)
+                points.append({point.x() / frame.width(), point.y() / frame.height()});
+            found.append(points);
+        }
+        trackedFaces = found;
+    }
     // What the faces are doing, for scripts that wait for a mouth to open and the like.
     if (host && trackFaces) {
         while (faceDetectors.size() < faces.size())
@@ -446,8 +502,8 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
     if (host && trackFaces) {
         for (const LensHeadBinding &binding : std::as_const(draws.heads)) {
             if (binding.faceIndex < 0 || binding.faceIndex >= faces.size() || (binding.attachment == 2 && candide.isEmpty()) ||
-                (binding.attachment != 0 && binding.attachment != 2))
-                continue;
+                (binding.attachment != 0 && binding.attachment != 1 && binding.attachment != 2))
+                continue; // 1, the Candide centre, is answered as the head's centre
             const auto pose = estimateHeadPose(faces[binding.faceIndex], frame.size());
             if (!pose)
                 continue;
@@ -487,16 +543,90 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                 outlines.append(QList<QPointF>(face.begin(), face.begin() + 68));
         options.masks.insert("face", faceMaskFromPoints(outlines, frame.size()));
     }
-    // A Lens that repaints the head bald gets the camera picture with the hair painted over
-    // (hairhide.h): not the original's model, and only when a hair mask is there.
+    // A Lens that repaints the head bald: its own model does it (baldhead.h). Where the model
+    // cannot be run, the hair is painted over instead (hairhide.h), which needs a hair mask.
     QImage bald;
-    if (draws.hidesHair && options.masks.contains("hair")) {
-        QList<QList<QPointF>> heads;
-        for (const auto &face : std::as_const(faces))
-            if (face.size() >= 68)
-                heads.append(QList<QPointF>(face.begin(), face.begin() + 68));
+    QList<QList<QPointF>> heads;
+    for (const auto &face : std::as_const(faces))
+        if (face.size() >= 68)
+            heads.append(QList<QPointF>(face.begin(), face.begin() + 68));
+    // SNAPCAM_BALD_MODEL=0 keeps the painting-over; SNAPCAM_BALD_SQUARE="sides,lift" places the square, for fitting it.
+    static const bool ownModel = qEnvironmentVariable("SNAPCAM_BALD_MODEL", "1") != "0";
+    if (draws.hidesHair && ownModel && !draws.hairModelFile.isEmpty() && !baldModelRead) {
+        baldModelRead = true;
+        const QByteArray file = archiveMember(archive, draws.hairModelFile, 64 * 1024 * 1024);
+        if (file.isEmpty())
+            baldModelProblem = QStringLiteral("the archive has no %1").arg(QString::fromUtf8(draws.hairModelFile));
+        else
+            dnn::readModel(file, *baldModel, baldModelProblem);
+    }
+    if (draws.hidesHair && ownModel && !baldModel->isEmpty() && !heads.isEmpty()) {
+        baldhead::Settings settings;
+        settings.textureScale = draws.faceCropScale;
+        settings.mouthWeight = draws.faceCropMouthWeight;
+        settings.fades = !draws.hairModelByComponent;
+        settings.condition = draws.hairModelCondition;
+        const QStringList placed = qEnvironmentVariable("SNAPCAM_BALD_SQUARE").split(',', Qt::SkipEmptyParts);
+        if (placed.size() == 2)
+            settings.faceSides = placed[0].toDouble(), settings.lift = placed[1].toDouble();
+        QList<baldhead::Square> squares;
+        for (const auto &head : std::as_const(heads))
+            squares.append(baldhead::squareFor(head, settings));
+        // SNAPCAM_MODELS_MAY_LAG=1 takes the live camera's way for a single picture too, for checking it.
+        static const bool lagAsked = qEnvironmentVariableIntValue("SNAPCAM_MODELS_MAY_LAG");
+        if (options.modelsMayLag || lagAsked) {
+            // The newest answers there are go on the faces where they are now; the next ones are
+            // worked out from this picture meanwhile. Only the first picture waits.
+            const auto finished = [&] {
+                QList<dnn::Tensor> answers = baldJob.get();
+                if (!answers.isEmpty())
+                    baldAnswers = answers;
+            };
+            if (baldJob.valid() && baldJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                finished();
+            if (!baldJob.valid())
+                baldJob = std::async(std::launch::async, [camera = frame.convertToFormat(QImage::Format_RGB888), model = baldModel, squares, settings] {
+                    QList<dnn::Tensor> answers;
+                    QString problem;
+                    for (const baldhead::Square &square : squares) {
+                        dnn::Tensor made;
+                        // Faces are answered apart, each from the camera picture as it came.
+                        if (square.side > 2 && !baldhead::answered(camera, *model, square, settings, made, problem))
+                            return QList<dnn::Tensor>();
+                        answers.append(made);
+                    }
+                    return answers;
+                });
+            if (baldAnswers.isEmpty())
+                finished();
+            if (!baldAnswers.isEmpty()) {
+                bald = frame.convertToFormat(QImage::Format_RGB888);
+                for (qsizetype i = 0; i < squares.size() && i < baldAnswers.size(); ++i)
+                    baldhead::laidOver(bald, baldAnswers[i], squares[i], settings);
+            } else {
+                baldModelProblem = QStringLiteral("it gave no answer");
+            }
+        } else {
+            if (baldMade.isNull() || baldFrom != frame || baldFaces != heads) {
+                QString problem;
+                baldMade = baldhead::repainted(frame, *baldModel, squares, settings, problem);
+                baldFrom = frame;
+                baldFaces = heads;
+                if (baldMade.isNull())
+                    baldModelProblem = problem;
+            }
+            bald = baldMade;
+        }
+    }
+    if (!bald.isNull()) {
+        line(QStringLiteral("hair hidden: the Lens's bald-head model repainted the head (%1 faces)").arg(heads.size()));
+    } else if (draws.hidesHair && options.masks.contains("hair")) {
         bald = hideHair(frame, options.masks.value("hair"), heads);
-        line(QStringLiteral("hair hidden: the Lens's own bald-head model is not run; the hair is painted over (%1 faces)").arg(heads.size()));
+        line(QStringLiteral("hair hidden: the Lens's own bald-head model is not run%1; the hair is painted over (%2 faces)")
+                 .arg(baldModelProblem.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(baldModelProblem))
+                 .arg(heads.size()));
+    } else if (draws.hairModelOff) {
+        line(QStringLiteral("hair not hidden: the Lens has its bald-head model turned off"));
     } else if (draws.hidesHair) {
         line(QStringLiteral("hair not hidden: the Lens repaints the head bald, and no hair mask was given"));
     }
@@ -716,8 +846,15 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                 continue;
             }
             if (trackFaces && draws.faceEffects.contains(visual.component)) {
-                for (const auto &effect : draws.faceEffects.value(visual.component)) {
+                for (LensFaceEffect effect : draws.faceEffects.value(visual.component)) {
                     reason = effect.problem;
+                    // The face a script chose, where one did.
+                    for (auto &write : scriptState.writes) {
+                        if (write.kind == "property" && write.name == "faceIndex" && write.target == effect.component && write.value.isDouble()) {
+                            effect.faceIndex = write.value.toInt();
+                            write.applied = true;
+                        }
+                    }
                     const GpuMesh mesh =
                         faceMesh(effect, faces, effect.drawMouth ? mouthTriangles : faceTriangles, frame.size());
                     if (reason.isEmpty() && mesh.indices.isEmpty()) {
@@ -777,8 +914,12 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                     }
                     // The picture of the Lens's bald-head model: the hair is already painted over
                     // in the camera picture (hairhide.h), so nothing is missing where it would go.
+                    if (draws.hairModelOff && reason.contains("ProxyTextureProvider") && effect.material.contains("bald", Qt::CaseInsensitive)) {
+                        line(QStringLiteral("image left out: order %1 %2: the bald-head model it shows is turned off").arg(effect.renderOrder).arg(effect.material));
+                        continue;
+                    }
                     if (!bald.isNull() && reason.contains("ProxyTextureProvider") && effect.material.contains("bald", Qt::CaseInsensitive)) {
-                        line(QStringLiteral("image left out: order %1 %2: it shows the Lens's bald-head model, which the engine's own hair hiding stands in for")
+                        line(QStringLiteral("image left out: order %1 %2: it shows the Lens's bald-head model, whose repainting is already in the camera picture")
                                  .arg(effect.renderOrder)
                                  .arg(effect.material));
                         continue;

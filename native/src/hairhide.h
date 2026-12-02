@@ -2,9 +2,10 @@
 
 // Hiding the wearer's own hair, for Lenses that put a wig on.
 //
-// **This is not the original's method.** The hair template ships a model of
-// its own ("bald_model.dnn") that repaints the head bald; that file is
-// scrambled and is not read. Here a hair mask (tools/hair_mask.py) says where
+// **This is not the original's method, and is the second choice.** The hair
+// template ships a model of its own ("bald_model.dnn") that repaints the head
+// bald, and the engine runs it (baldhead.h). This stands in where that model
+// cannot be run. Here a hair mask (tools/hair_mask.py) says where
 // the hair is, and the hair is painted over: with the wearer's skin colour
 // where the skull is, and with what surrounds the hair everywhere else. The
 // skull is an ellipse placed from the eyes and the chin. The result is plain

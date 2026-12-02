@@ -237,6 +237,16 @@ struct LensDrawList {
     // True for a Lens that repaints the wearer's head bald before it draws (the hair template's
     // "ML Bald" layer, fed by a model named bald_model): the engine hides the hair its own way.
     bool hidesHair = false;
+    // The Lens has a bald-head model, and its scripts or scene have every model component off.
+    bool hairModelOff = false;
+    // The archive member holding that model, and the settings of the face square it is fed
+    // (Provider.FaceCropTextureProvider): see baldhead.h.
+    QByteArray hairModelFile;
+    double faceCropScale = 1.25, faceCropMouthWeight = 0.1;
+    // Set when the model is run by the "Bald Character" component (a script, not the hair
+    // template's layer): what the script feeds the model's second input, by its `mode`.
+    bool hairModelByComponent = false;
+    QList<float> hairModelCondition;
     // The kinds of segmentation mask the archive's textures name ("background", "body" ...),
     // whether a camera or a material uses them.
     QStringList segmentationKinds;
@@ -305,19 +315,35 @@ struct LensSceneWrites {
         bool operator==(const Made &other) const { return uid == other.uid && type == other.type && owner == other.owner && name == other.name; }
     };
     QList<Made> made;
+    // Subtrees scripts copied, in the order made: `source` is the scene object copied, or the
+    // prefab asset whose object was instantiated; `uid` is the copy's root, which hangs under
+    // `owner` (at the top of the scene when empty); `uids` gives every object and component of
+    // the subtree, by its stored UID, the UID of its copy.
+    struct Graft {
+        QString uid, source, owner;
+        QHash<QString, QString> uids;
+        bool operator==(const Graft &other) const { return uid == other.uid && source == other.source && owner == other.owner && uids == other.uids; }
+    };
+    QList<Graft> grafts;
+    // Meshes scripts built (MeshBuilder), by the mesh asset's UID: what the script host recorded
+    // last, with `attributes` ({name, components}), `topology`, `vertices` (interleaved) and `indices`.
+    QHash<QString, QJsonObject> scriptMeshes;
+    // Pixels a script wrote into a procedural texture, by the texture's UID, in write order;
+    // each is the parsed record {x, y, width, height, channels, pixels (base64)}.
+    QHash<QString, QList<QJsonObject>> proceduralPixels;
     // Fields scripts set on an object or a component, as the scene stores them: by UID, then
     // by field name, the field's node without its name ({"value": ...} or {"children": [...]}).
     QHash<QString, QJsonObject> fields;
     bool isEmpty() const
     {
         return componentMaterials.isEmpty() && materialTextures.isEmpty() && componentStretch.isEmpty() && materialClones.isEmpty() &&
-               hairGravity.isEmpty() && made.isEmpty() && fields.isEmpty();
+               hairGravity.isEmpty() && made.isEmpty() && proceduralPixels.isEmpty() && fields.isEmpty() && grafts.isEmpty() && scriptMeshes.isEmpty();
     }
     bool operator==(const LensSceneWrites &other) const
     {
         return componentMaterials == other.componentMaterials && materialTextures == other.materialTextures &&
                componentStretch == other.componentStretch && materialClones == other.materialClones && hairGravity == other.hairGravity &&
-               made == other.made && fields == other.fields;
+               made == other.made && proceduralPixels == other.proceduralPixels && fields == other.fields && grafts == other.grafts && scriptMeshes == other.scriptMeshes;
     }
     bool operator!=(const LensSceneWrites &other) const { return !(*this == other); }
 };

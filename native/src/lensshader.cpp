@@ -71,6 +71,11 @@ LensShaderStage buildLensShaderStage(const std::string &shader, bool vertex, Len
         // Host-supplied settings. One color attachment, no stereo or instancing.
         {"sc_FragDataCount", "1"},
         {"sc_RenderingSpace", std::to_string(int(space))},
+        // How depth is written. The headers compare sc_DepthBufferMode with these names and define
+        // neither; left undefined, both read as 0, the comparison holds and every shader built
+        // from them writes logarithmic depth, in front of everything drawn without them.
+        {"SC_DEPTH_BUFFER_MODE_REGULAR", "0"},
+        {"SC_DEPTH_BUFFER_MODE_LOGARITHMIC", "1"},
         // Wrap-mode numbering used by the compiled std2 headers.
         {"SOFTWARE_WRAP_MODE_DISABLED", "-1"},
         {"SOFTWARE_WRAP_MODE_CLAMP_TO_EDGE", "0"},

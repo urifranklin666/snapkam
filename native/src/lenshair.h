@@ -26,6 +26,7 @@
 #include <QList>
 #include <QMatrix4x4>
 #include <QVector3D>
+#include <QtGlobal>
 #include <algorithm>
 #include <cmath>
 #include <memory>
@@ -175,7 +176,8 @@ inline QList<std::shared_ptr<GpuMesh3D>> buildHairMeshes(const QList<QList<QVect
             const float pull = settings.gravity.length();
             // The turn levels off: stiff hair never quite lines up with the pull, hair with no stiffness nearly does.
             // A pull far beyond the stiffness (a strong wind) lines it up as well.
-            const float strength = pull * 150 / std::max(settings.bendStiffness, 1.0f) / 1.2f;
+            static const float bendScale = qEnvironmentVariableIsSet("SNAPCAM_HAIR_BEND") ? qEnvironmentVariable("SNAPCAM_HAIR_BEND").toFloat() : 1.0f;
+            const float strength = pull * 150 * bendScale / std::max(settings.bendStiffness, 1.0f) / 1.2f;
             const float most = settings.bendStiffness <= 1 ? 4.0f : 1.6f + std::min(2.4f, strength);
             const float sway = most * (1 - std::exp(-strength));
             const bool collide = sway >= 0.5f; // hair that keeps its drawn shape was drawn clear of the head

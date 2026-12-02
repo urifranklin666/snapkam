@@ -13,6 +13,7 @@
 #include "facetracker.h"
 #include "candidefit.h"
 #include "gpulensrenderer.h"
+#include "gpupass.h"
 #include "segmenter.h"
 #include "effectstage.h"
 #include "platformpaths.h"
@@ -25,6 +26,8 @@
 
 #include <QCamera>
 #include <QCommandLineParser>
+#include <QCryptographicHash>
+#include <QStandardPaths>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -980,6 +983,41 @@ private:
     bool importPending = false;
 };
 
+// A Lens may carry its own neutral face mesh. Extract it once, keyed by content,
+// so the engine can use the photo's personalised shape.
+static QString lensFaceMemberPath(const QString &archivePath, const char *member, const char *prefix)
+{
+    if (archivePath.isEmpty())
+        return {};
+    QFile file(archivePath);
+    if (!file.open(QIODevice::ReadOnly) || file.size() > 16 * 1024 * 1024)
+        return {};
+    const QByteArray archive = file.readAll();
+    const QByteArray data = archiveMember(archive, member, 8 * 1024 * 1024);
+    if (data.isEmpty())
+        return {};
+    const QByteArray digest = QCryptographicHash::hash(data, QCryptographicHash::Sha1).toHex();
+    const QString path = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+                             .filePath(QStringLiteral("%1-%2.obj").arg(QString::fromLatin1(prefix),
+                                                                       QString::fromLatin1(digest)));
+    if (!QFile::exists(path)) {
+        QFile output(path);
+        if (!output.open(QIODevice::WriteOnly) || output.write(data) != data.size())
+            return {};
+    }
+    return path;
+}
+
+static QString lensFaceMeshPath(const QString &archivePath)
+{
+    return lensFaceMemberPath(archivePath, "FaceMesh/face_mesh_uv.obj", "snapkam-face");
+}
+
+static QString lensFacePatchesPath(const QString &archivePath)
+{
+    return lensFaceMemberPath(archivePath, "FaceMesh/face_mesh_patches.obj", "snapkam-face-patches");
+}
+
 // The GPU Lens engine for the live preview and virtual camera (--gpu-engine).
 class GpuLiveEngine : public LensEngine {
 public:
@@ -992,6 +1030,8 @@ public:
         }
         GpuLensOptions options;
         options.coreResources = Paths::coreResources(coreResources);
+        options.faceMeshPath = lensFaceMeshPath(archivePath);
+        options.facePatchesPath = lensFacePatchesPath(archivePath);
         fprintf(stderr, "Resources: %s\n", qPrintable(QDir::cleanPath(options.coreResources)));
         options.faceModel = Paths::faceModel(faceModel);
         if (!QFile::exists(options.faceModel)) {
@@ -1006,6 +1046,8 @@ public:
         options.liveBodyMask = [this] { return segmenter.started() ? segmenter.collect(awaitedMask, 12) : QImage(); };
         // The hair model is slower (some 65 ms): the newest mask there is is used, without waiting for this frame's.
         options.liveHairMask = [this] { return hairMasker.started() ? hairMasker.collect(awaitedHair, 0) : QImage(); };
+        // A Lens's own bald-head model takes some 30 ms: its newest answer is used, like the hair mask.
+        options.modelsMayLag = true;
         // The face mesh model follows turned heads; without its setup the dlib predictor is used.
         const QString landmarkPython = Paths::helperPython("face-landmarks");
         const QString landmarkTool = Paths::toolPath("face_landmarks.py");
@@ -1237,6 +1279,8 @@ int main(int argc, char **argv)
     parser.addOption({"run-scripts", "With --gpu-post-effects, run the startup part of the Lens's scripts and apply "
                                      "the material values they set."});
     parser.addOption({"frames", "With --gpu-post-effects, draw this many frames 1/30 s apart and save the last.", "count", "1"});
+    parser.addOption({"frame-step", "With --frames, the time between frames in seconds (default 1/30). The captures of the "
+                                    "original client were drawn about 0.15 s apart.", "seconds"});
     parser.setApplicationDescription("Use --dump-scene <scene.scn> alone to print v2 scene records as JSON.");
     parser.addOption({"test-pattern", "Start with synthetic camera input."});
     parser.addOption({"still", "Start with this picture in place of the camera (shown as the test pattern source).", "image"});
@@ -1256,6 +1300,10 @@ int main(int argc, char **argv)
     parser.addOption({"serve-frames", "Stream raw RGBA frames on stdin and draw them with the GPU engine; each frame "
                       "comes back on stdout. Needs --lens-archive and --core-resources."});
     parser.process(app);
+    // The faint box around a Lens's flames and glows is taken away in the live window and kept in
+    // single pictures, which are compared with the original client's. SNAPCAM_LEVEL_GLOW=0 or 1 decides either way.
+    setLevelGlowPictures(qEnvironmentVariableIsSet("SNAPCAM_LEVEL_GLOW") ? qEnvironmentVariableIntValue("SNAPCAM_LEVEL_GLOW") != 0
+                                                                         : !parser.isSet("render-frame"));
     Paths::exportForHelpers();
     const QDir workspace(Paths::installRoot());
     if (parser.isSet("import-to-catalog")) {
@@ -1329,6 +1377,12 @@ int main(int argc, char **argv)
             fprintf(stderr, "--frames takes a count from 1 to 600.\n");
             return 2;
         }
+        bool validStep = true;
+        const double frameStep = parser.isSet("frame-step") ? parser.value("frame-step").toDouble(&validStep) : 1.0 / 30;
+        if (!validStep || frameStep <= 0 || frameStep > 1) {
+            fprintf(stderr, "--frame-step takes a time in seconds, above 0 and up to 1.\n");
+            return 2;
+        }
         const QImage input(parser.value("render-frame"));
         QFile archive(parser.value("lens-archive"));
         if (!validTime || input.isNull() || !archive.open(QIODevice::ReadOnly) || archive.size() > 16 * 1024 * 1024) {
@@ -1338,6 +1392,8 @@ int main(int argc, char **argv)
         QString error;
         GpuLensOptions options;
         options.coreResources = parser.value("core-resources");
+        options.faceMeshPath = lensFaceMeshPath(parser.value("lens-archive"));
+        options.facePatchesPath = lensFacePatchesPath(parser.value("lens-archive"));
         options.faceModel = parser.value("face-model");
         // SNAPCAM_FACE_MESH_TRACKER=1 follows the face with the face mesh model here too, as the live app does.
         if (qEnvironmentVariableIntValue("SNAPCAM_FACE_MESH_TRACKER") && !options.faceModel.isEmpty()) {
@@ -1424,7 +1480,7 @@ int main(int argc, char **argv)
         for (int index = 0; index < frameCount; ++index) {
             if (index == tapFrame)
                 lens.tap(QPointF(0.5, 0.5));
-            frame = lens.render(cameraFrame, time + index / 30.0, &report, error);
+            frame = lens.render(cameraFrame, time + index * frameStep, &report, error);
             if (frame.isNull()) {
                 fprintf(stderr, "%s\n", qPrintable(error));
                 return index == 0 ? 2 : 1;
@@ -1469,9 +1525,9 @@ int main(int argc, char **argv)
             if (!writeLines.contains(key))
                 writeKeys.append(key);
             auto &entry = writeLines[key];
-            entry.first = QStringLiteral("script write %1: %2 %3.%4 = %5")
+            entry.first = QStringLiteral("script write %1: %2 %3.%4 = %5 (%6)")
                               .arg(write.applied ? "applied" : "not applied", write.kind, write.type, write.name,
-                                   QString::fromUtf8(QJsonDocument(QJsonArray{write.value}).toJson(QJsonDocument::Compact)));
+                                   QString::fromUtf8(QJsonDocument(QJsonArray{write.value}).toJson(QJsonDocument::Compact)), write.target);
             ++entry.second;
         }
         for (const auto &key : std::as_const(writeKeys))
@@ -1502,6 +1558,8 @@ int main(int argc, char **argv)
         }
         GpuLensOptions options;
         options.coreResources = parser.value("core-resources");
+        options.faceMeshPath = lensFaceMeshPath(parser.value("lens-archive"));
+        options.facePatchesPath = lensFacePatchesPath(parser.value("lens-archive"));
         options.faceModel = parser.value("face-model");
         if (options.faceModel.isEmpty()) {
             const QDir bin(QCoreApplication::applicationDirPath());

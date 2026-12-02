@@ -125,6 +125,8 @@ void sampleCrop(const dlib::array2d<unsigned char> &image, const CropMap &map, d
 
 const double findScore = 0.5;  // face probability needed to start following with the mesh model
 const double keepScore = 0.35; // and to go on following
+// A found face's points have settled when a further look moves them by less than this part of the square's side (root mean square).
+const double settledWithin = 0.0003;
 const int retryFor = 90;       // frames a lost face is looked for where it was last seen
 const int returnAfter = 3;     // good frames in a row before a lost face counts as back
 
@@ -346,6 +348,33 @@ QList<FacePoints> FaceTracker::State::locateMesh(const QImage &frame, const QIma
                 return failed();
             if (score < findScore)
                 continue;
+            // The points depend a little on the square they were looked for in, and the
+            // next square on the points: followed over frames they settle somewhere else
+            // than where the detector's box started them (on the test portrait the gap
+            // between the lips went from 20 to 23.6 pixels over three frames, and the
+            // smoother spread that over twenty). The settling is done here, before the
+            // face is first reported, so that a face is the same on its first frame as
+            // on its hundredth. SNAPCAM_MESH_SETTLE=0 leaves it out.
+            static const int settleTurns = qEnvironmentVariableIsSet("SNAPCAM_MESH_SETTLE") ? qEnvironmentVariableIntValue("SNAPCAM_MESH_SETTLE") : 8;
+            for (int turn = 0; turn < settleTurns; ++turn) {
+                const MeshRect rect = meshRect(track.mesh);
+                MeshPoints next;
+                double nextScore = 0;
+                if (!infer(rect, next, nextScore))
+                    return failed();
+                if (nextScore < findScore)
+                    break;
+                double moved = 0;
+                for (size_t i = 0; i < next.size(); ++i) {
+                    const QPointF step = next[i] - track.mesh[i];
+                    moved += step.x() * step.x() + step.y() * step.y();
+                }
+                moved = std::sqrt(moved / next.size());
+                track.mesh = next;
+                score = nextScore;
+                if (moved < settledWithin * rect.side)
+                    break;
+            }
             takeMesh(track, MeshPoints(track.mesh), true);
             // A face found by the detector replaces the lost ones still being looked for.
             meshTracks.erase(std::remove_if(meshTracks.begin(), meshTracks.end(), [](const MeshTrack &old) { return old.lostFor > 0; }),

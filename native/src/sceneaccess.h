@@ -30,6 +30,13 @@ inline QString value(const QJsonArray &records, const QString &name)
 
 inline QString filePath(const QJsonArray &provider)
 {
-    return value(group(provider, "fileinfo"), "path");
+    // Newer scenes nest the path in fileinfo; older ones store it as `filename`
+    // (a provider's own `path` appears in a few hand-made assets).
+    QString path = value(group(provider, "fileinfo"), "path");
+    if (path.isEmpty())
+        path = value(provider, "filename");
+    if (path.isEmpty())
+        path = value(provider, "path");
+    return path;
 }
 }

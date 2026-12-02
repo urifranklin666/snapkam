@@ -47,6 +47,10 @@ const char prelude[] = R"JS(
         V.prototype.mult = function (o) { return map(this, function (v, k) { return v * o[k]; }); };
         V.prototype.div = function (o) { return map(this, function (v, k) { return v / o[k]; }); };
         V.prototype.scale = V.prototype.mult;
+        V.prototype.multVec = V.prototype.mult;
+        V.prototype.addVec = V.prototype.add;
+        V.prototype.subVec = V.prototype.sub;
+        V.prototype.divVec = V.prototype.div;
         V.prototype.uniformScale = function (s) { return map(this, function (v) { return v * s; }); };
         V.prototype.dot = function (o) { var self = this; return keys.reduce(function (s, k) { return s + self[k] * o[k]; }, 0); };
         V.prototype.distance = function (o) { return this.sub(o).length; };
@@ -54,6 +58,7 @@ const char prelude[] = R"JS(
             var l = this.length * o.length;
             return l > 0 ? Math.acos(Math.max(-1, Math.min(1, this.dot(o) / l))) : 0;
         };
+        V.prototype.angleBetween = V.prototype.angleTo;
         V.prototype.reflect = function (normal) { return this.sub(normal.uniformScale(2 * this.dot(normal))); };
         V.prototype.project = function (o) { var l = o.dot(o); return l > 0 ? o.uniformScale(this.dot(o) / l) : new V(); };
         V.prototype.projectOnPlane = function (normal) { return this.sub(this.project(normal)); };
@@ -72,6 +77,7 @@ const char prelude[] = R"JS(
         V.zero = function () { return new V(); };
         V.one = function () { return map(new V(), function () { return 1; }); };
         V.lerp = function (a, b, t) { return map(a, function (v, k) { return v + (b[k] - v) * t; }); };
+        V.angleBetween = function (a, b) { return a.angleTo(b); };
         V.prototype.__keys = keys;
         G[name] = V;
         return V;
@@ -100,6 +106,18 @@ const char prelude[] = R"JS(
         return qy.multiply(qx).multiply(qz);
     };
     quat.fromEulerVec = function (v) { return quat.fromEulerAngles(v.x, v.y, v.z); };
+    // The turn that takes one direction to another.
+    quat.rotationFromTo = function (from, to) {
+        var a = from.normalize(), b = to.normalize(), d = a.dot(b);
+        if (d >= 1 - 1e-6) return quat.quatIdentity();
+        if (d <= -1 + 1e-6) {
+            var axis = Math.abs(a.x) < 0.9 ? new vec3(1, 0, 0).cross(a) : new vec3(0, 1, 0).cross(a);
+            return quat.angleAxis(Math.PI, axis.normalize());
+        }
+        var c = a.cross(b), q = new quat(1 + d, c.x, c.y, c.z);
+        q.normalize();
+        return q;
+    };
     // The rotation whose x, y and z axes are these (unit, square to each other, right-handed).
     function quatFromAxes(x, y, z) {
         var t = x.x + y.y + z.z, q;
@@ -123,6 +141,11 @@ const char prelude[] = R"JS(
         var m12 = 2 * (y * z - w * x), m02 = 2 * (x * z + w * y), m22 = 1 - 2 * (x * x + y * y), m10 = 2 * (x * y + w * z), m11 = 1 - 2 * (x * x + z * z);
         return new vec3(Math.asin(Math.max(-1, Math.min(1, -m12))), Math.atan2(m02, m22), Math.atan2(m10, m11));
     };
+    // The older name, in degrees (the scripting reference's units for it).
+    quat.prototype.toEuler = function () {
+        var e = this.toEulerAngles(), k = 180 / Math.PI;
+        return new vec3(e.x * k, e.y * k, e.z * k);
+    };
     quat.slerp = function (a, b, t) {
         var d = a.dot(b), sign = d < 0 ? -1 : 1;
         d = Math.min(1, Math.abs(d));
@@ -141,6 +164,7 @@ const char prelude[] = R"JS(
         var p = this.multiply(new quat(0, v.x, v.y, v.z)).multiply(this.invert());
         return new vec3(p.x, p.y, p.z);
     };
+    quat.prototype.mult = quat.prototype.multiply;
     quat.prototype.invert = function () {
         var n = this.dot(this) || 1;
         return new quat(this.w / n, -this.x / n, -this.y / n, -this.z / n);
@@ -158,13 +182,170 @@ const char prelude[] = R"JS(
     quat.prototype.equal = function (o) { return this.w === o.w && this.x === o.x && this.y === o.y && this.z === o.z; };
     quat.prototype.toString = function () { return '{w: ' + this.w + ', x: ' + this.x + ', y: ' + this.y + ', z: ' + this.z + '}'; };
     quat.prototype.__keys = ['w', 'x', 'y', 'z'];
+    // The turn from one rotation to another, as an angle. A rotation and its opposite are
+    // the same turn, so the dot product is taken without its sign (a camera gyro template).
+    quat.angleBetween = function (a, b) {
+        var d = Math.abs(a.dot(b)), la = Math.sqrt(a.dot(a)) || 1, lb = Math.sqrt(b.dot(b)) || 1;
+        return 2 * Math.acos(Math.max(-1, Math.min(1, d / (la * lb))));
+    };
     G.quat = quat;
+
+    // A column-major 3x3 matrix, as Lens Studio's mat3.
+    function mat3(values) {
+        this.m = values && values.length === 9 ? values.slice() : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    }
+    mat3.identity = function () { return new mat3(); };
+    mat3.zero = function () { return new mat3([0, 0, 0, 0, 0, 0, 0, 0, 0]); };
+    mat3.clone = function (m) { return new mat3(m.m); };
+    mat3.makeFromRotation = function (q) {
+        var x = q.x, y = q.y, z = q.z, w = q.w;
+        return new mat3([1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y),
+                         2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x),
+                         2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)]);
+    };
+    mat3.fromEulerAngles = function (e) { return mat3.makeFromRotation(quat.fromEulerAngles(e.x, e.y, e.z)); };
+    mat3.multiply = function (a, b) {
+        var r = new Array(9);
+        for (var c = 0; c < 3; ++c)
+            for (var row = 0; row < 3; ++row)
+                r[c * 3 + row] = a.m[row] * b.m[c * 3] + a.m[3 + row] * b.m[c * 3 + 1] + a.m[6 + row] * b.m[c * 3 + 2];
+        return new mat3(r);
+    };
+    mat3.prototype.multiply = function (other) { return mat3.multiply(this, other); };
+    mat3.prototype.multiplyVec3 = function (v) {
+        var m = this.m;
+        return new vec3(m[0] * v.x + m[3] * v.y + m[6] * v.z, m[1] * v.x + m[4] * v.y + m[7] * v.z, m[2] * v.x + m[5] * v.y + m[8] * v.z);
+    };
+    mat3.prototype.transpose = function () { var m = this.m; return new mat3([m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]]); };
+    mat3.prototype.__keys = ['m'];
+    // The columns and rows by name; a column can be assigned, as a template builds a basis
+    // from three directions (`m.column1 = yAxis`).
+    ['column0', 'column1', 'column2'].forEach(function (name, c) {
+        Object.defineProperty(mat3.prototype, name, {
+            get: function () { var m = this.m; return new vec3(m[c * 3], m[c * 3 + 1], m[c * 3 + 2]); },
+            set: function (v) { this.m[c * 3] = v.x; this.m[c * 3 + 1] = v.y; this.m[c * 3 + 2] = v.z; }
+        });
+    });
+    ['row0', 'row1', 'row2'].forEach(function (name, r) {
+        Object.defineProperty(mat3.prototype, name, {
+            get: function () { var m = this.m; return new vec3(m[r], m[3 + r], m[6 + r]); }
+        });
+    });
+    G.mat3 = mat3;
+
+    // A column-major 4x4 matrix, as Lens Studio's mat4. The template libraries bring
+    // their own copy; this is the global one for scripts that call it directly.
+    function mat4(values) {
+        this.m = values && values.length === 16 ? values.slice() : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    }
+    mat4.identity = function () { return new mat4(); };
+    mat4.zero = function () { return new mat4([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); };
+    mat4.clone = function (m) { return new mat4(m.m); };
+    mat4.multiply = function (a, b) {
+        var r = new Array(16);
+        for (var c = 0; c < 4; ++c)
+            for (var row = 0; row < 4; ++row)
+                r[c * 4 + row] = a.m[row] * b.m[c * 4] + a.m[4 + row] * b.m[c * 4 + 1] +
+                                  a.m[8 + row] * b.m[c * 4 + 2] + a.m[12 + row] * b.m[c * 4 + 3];
+        return new mat4(r);
+    };
+    mat4.perspective = function (fovY, aspect, near, far) {
+        var f = 1 / Math.tan(fovY * Math.PI / 360), out = mat4.zero().m;
+        out[0] = f / aspect; out[5] = f; out[10] = (far + near) / (near - far); out[11] = -1;
+        out[14] = 2 * far * near / (near - far);
+        return new mat4(out);
+    };
+    mat4.orthographic = function (left, right, bottom, top, near, far) {
+        var out = mat4.identity().m;
+        out[0] = 2 / (right - left); out[5] = 2 / (top - bottom); out[10] = -2 / (far - near);
+        out[12] = -(right + left) / (right - left); out[13] = -(top + bottom) / (top - bottom);
+        out[14] = -(far + near) / (far - near);
+        return new mat4(out);
+    };
+    mat4.fromTranslation = function (v) { var m = mat4.identity(); m.m[12] = v.x; m.m[13] = v.y; m.m[14] = v.z; return m; };
+    mat4.fromScale = function (v) { var m = mat4.identity(); m.m[0] = v.x; m.m[5] = v.y; m.m[10] = v.z; return m; };
+    mat4.fromRotation = function (q) {
+        var x = q.x, y = q.y, z = q.z, w = q.w, m = mat4.identity().m;
+        m[0] = 1 - 2 * (y * y + z * z); m[1] = 2 * (x * y + w * z); m[2] = 2 * (x * z - w * y);
+        m[4] = 2 * (x * y - w * z); m[5] = 1 - 2 * (x * x + z * z); m[6] = 2 * (y * z + w * x);
+        m[8] = 2 * (x * z + w * y); m[9] = 2 * (y * z - w * x); m[10] = 1 - 2 * (x * x + y * y);
+        return new mat4(m);
+    };
+    mat4.fromEulerAngles = function (e) { return mat4.fromRotation(quat.fromEulerAngles(e.x, e.y, e.z)); };
+    mat4.makeBasis = function (x, y, z) {
+        return new mat4([x.x, x.y, x.z, 0, y.x, y.y, y.z, 0, z.x, z.y, z.z, 0, 0, 0, 0, 1]);
+    };
+    mat4.compose = function (translation, rotation, scale) {
+        return mat4.multiply(mat4.multiply(mat4.fromTranslation(translation), mat4.fromRotation(rotation)), mat4.fromScale(scale));
+    };
+    mat4.prototype.multiplyVec4 = function (v) {
+        var m = this.m, x = v.x, y = v.y, z = v.z, w = v.w !== undefined ? v.w : 1;
+        return new vec4(m[0] * x + m[4] * y + m[8] * z + m[12] * w,
+                        m[1] * x + m[5] * y + m[9] * z + m[13] * w,
+                        m[2] * x + m[6] * y + m[10] * z + m[14] * w,
+                        m[3] * x + m[7] * y + m[11] * z + m[15] * w);
+    };
+    mat4.prototype.multiplyVec3 = function (v) { var r = this.multiplyVec4(new vec4(v.x, v.y, v.z, 0)); return new vec3(r.x, r.y, r.z); };
+    mat4.prototype.multiplyDirection = mat4.prototype.multiplyVec3;
+    mat4.prototype.multiplyPoint = function (v) { var r = this.multiplyVec4(new vec4(v.x, v.y, v.z, 1)); return new vec3(r.x, r.y, r.z); };
+    mat4.prototype.multiply = function (other) { return mat4.multiply(this, other); };
+    mat4.prototype.mult = mat4.prototype.multiply;
+    mat4.prototype.mul = mat4.prototype.multiply;
+    mat4.prototype.clone = function () { return new mat4(this.m); };
+    mat4.prototype.transpose = function () {
+        var m = this.m;
+        return new mat4([m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15]]);
+    };
+    mat4.prototype.inverse = function () {
+        var m = this.m, inv = new Array(16);
+        inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+        inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+        inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+        inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+        inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+        inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+        inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+        inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+        inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+        inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+        inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+        inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+        inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+        inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+        inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+        inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+        var det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+        if (!det) return mat4.identity();
+        for (var i = 0; i < 16; ++i) inv[i] /= det;
+        return new mat4(inv);
+    };
+    mat4.prototype.toString = function () { return 'mat4(' + this.m.join(', ') + ')'; };
+    mat4.prototype.__keys = ['m'];
+    // The columns and rows by name, as a template reads a matrix it was handed
+    // (`getWorldTransform().column0.x`). Columns are the four numbers as stored.
+    ['column0', 'column1', 'column2', 'column3'].forEach(function (name, c) {
+        Object.defineProperty(mat4.prototype, name, {
+            get: function () { var m = this.m; return new vec4(m[c * 4], m[c * 4 + 1], m[c * 4 + 2], m[c * 4 + 3]); }
+        });
+    });
+    ['row0', 'row1', 'row2', 'row3'].forEach(function (name, r) {
+        Object.defineProperty(mat4.prototype, name, {
+            get: function () { var m = this.m; return new vec4(m[r], m[4 + r], m[8 + r], m[12 + r]); }
+        });
+    });
+    G.mat4 = mat4;
 
     var D, writes, proxies, passes, state, apis;
 
     function toPlain(value) {
+        // matrices go to a material as their flat column-major numbers
+        if (value instanceof mat4 || value instanceof mat3) return value.m;
         if (value && value.__keys) return value.__keys.map(function (k) { return value[k]; });
         if (value && typeof value === 'object' && value.__uid) return { ref: value.__uid };
+        // A ScreenTransform's rect: four edges, which the scene stores as fields.
+        if (value && typeof value.left === 'number' && typeof value.right === 'number' &&
+            typeof value.bottom === 'number' && typeof value.top === 'number')
+            return { left: value.left, right: value.right, bottom: value.bottom, top: value.top };
         if (value === null || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string') return value;
         return { unsupported: typeof value };
     }
@@ -195,6 +376,8 @@ const char prelude[] = R"JS(
                 if (typeof name !== 'string') return undefined;
                 if (name in values) return values[name];
                 if (name in material.props) return (values[name] = fromPlain(material.props[name]));
+                // A pass of a material a script cloned: the copy is this pass.
+                if (name === 'deepClone') return function () { return passProxy(componentUid, materialUid); };
                 // A pass has the properties its material gives it: one it lacks reads as
                 // undefined, which scripts test for (the tween library does) before using it.
                 return undefined;
@@ -214,10 +397,16 @@ const char prelude[] = R"JS(
     // not known here, so anything asked in world terms at or below such an
     // object is refused instead of answered from the rest pose.
     var places = {}, transforms = {}, created = 0, trackedPlaces = {};
+    // The faces tracking found in the last frame, each a flat list of its points' x and y from 0 to 1
+    // (y from the top); null until the renderer has said, which it does before the second frame.
+    var trackedFaces = null;
     // What a script may add to an object: components that need nothing from the renderer,
     // and a camera or a post effect, which the renderer is told of (kind "create").
     var creatable = ['Component.ScriptComponent', 'Component.AudioComponent', 'Component.TouchComponent', 'Component.InteractionComponent',
-                     'Component.DeviceTracking', 'Component.Camera', 'Component.PostEffectVisual', 'Component.HintsComponent'];
+                     'Component.DeviceTracking', 'Component.Camera', 'Component.PostEffectVisual', 'Component.HintsComponent',
+                     'Component.Head', 'Component.ScreenTransform', 'Component.Image', 'Component.SpriteVisual',
+                     'Component.MeshVisual', 'Component.RenderMeshVisual', 'Component.AudioChainComponent',
+                     'Component.RectangleSetter', 'Component.MLComponent', 'Component.ScreenRegionComponent'];
     // Each script component's own `script` object: what a script puts on it, other scripts read from the component.
     var scriptObjects = {};
     // Calls a script is owed later (an answer that the original gives after the script has returned): made before the next frame's update.
@@ -260,6 +449,23 @@ const char prelude[] = R"JS(
         });
         return (attachmentLists[uid] = list);
     }
+    // A set of render layers: a mask as a number, one bit a layer. The masks are wider than the 32 bits
+    // JavaScript's own bit operators keep, so the bits are walked.
+    function layerSet(mask) {
+        var combine = function (other, keep) {
+            var a = mask, b = layerNumber(other), out = 0;
+            for (var bit = 1; a >= 1 || b >= 1; bit *= 2, a = Math.floor(a / 2), b = Math.floor(b / 2))
+                if (keep(a % 2 >= 1, b % 2 >= 1)) out += bit;
+            return layerSet(out);
+        };
+        return { __layers: mask,
+                 union: function (other) { return combine(other, function (a, b) { return a || b; }); },
+                 intersect: function (other) { return combine(other, function (a, b) { return a && b; }); },
+                 except: function (other) { return combine(other, function (a, b) { return a && !b; }); },
+                 contains: function (other) { return combine(other, function (a, b) { return b && !a; }).__layers === 0; },
+                 isEmpty: function () { return mask === 0; },
+                 toString: function () { return 'LayerSet(' + mask + ')'; } };
+    }
     function layerNumber(value) { return value && value.__layers !== undefined ? value.__layers : +value || 0; }
     function placeOf(uid) {
         if (places[uid]) return places[uid];
@@ -275,8 +481,9 @@ const char prelude[] = R"JS(
         // An object that only turns to face something (LookAt) is still where its parent puts it:
         // its own position can be answered, its turn and anything below it cannot.
         var looks = info.placer === 'Component.LookAtComponent';
-        if (info.placer && info.placer !== 'Component.Head' && !looks)
-            throw unsupported('Transform.' + what + ' of an object that tracking or an animation places');
+        // Tracking or an animation places an object at run time. The scene's rest pose
+        // is the only place known before the first frame; scripts that ask anyway get
+        // that rather than an exception that would end the whole script.
         var own = placeOf(uid), at;
         if (!info.parent) at = { p: own.p, r: own.r, s: own.s };
         else {
@@ -342,6 +549,8 @@ const char prelude[] = R"JS(
             setLocalRotation: function (q) { set('rotation', copyQuat(q)); },
             setLocalScale: function (v) { set('scale', copyVec(v)); },
             getWorldPosition: function () { return copyVec(worldOf(uid, 'getWorldPosition').p); },
+            getWorldTransform: function () { var at = worldOf(uid, 'getWorldTransform'); return mat4.compose(at.p, at.r, at.s); },
+            getInvertedWorldTransform: function () { var at = worldOf(uid, 'getInvertedWorldTransform'); return mat4.compose(at.p, at.r, at.s).inverse(); },
             getWorldRotation: function () { return copyQuat(worldOf(uid, 'getWorldRotation').r); },
             getWorldScale: function () { return copyVec(worldOf(uid, 'getWorldScale').s); },
             setWorldPosition: function (v) {
@@ -371,10 +580,15 @@ const char prelude[] = R"JS(
     var mixers = {};
     function mixerOf(uid, info) {
         if (mixers[uid]) return mixers[uid];
+        // The older mixer keeps no clip list (its clips sit on the objects' Animation
+        // components, which this engine does not play). A script still asks for its
+        // BaseLayer, so give one that exists and does nothing, instead of failing it.
+        if (!(info.clips || []).length)
+            info.clips = [{ name: 'BaseLayer', from: 0, to: 0, speed: 1, weight: 1, cycles: -1, disabled: true }];
         var layers = {}, order = [];
         (info.clips || []).forEach(function (clip) {
             var length = Math.max(0, clip.to - clip.from);
-            var state = { name: clip.name, from: clip.from, to: clip.to, length: length, speed: clip.speed, weight: clip.weight,
+            var state = { name: clip.name || clip.layer, from: clip.from, to: clip.to, length: length, speed: clip.speed, weight: clip.weight,
                           cycles: clip.cycles === 0 ? -1 : clip.cycles, disabled: clip.disabled,
                           playing: !!info.autoplay && !clip.disabled, start: 0, held: 0, touched: false, callback: null, run: null };
             state.place = function () {
@@ -396,6 +610,10 @@ const char prelude[] = R"JS(
                 if (state.playing || !state.paused) return;
                 state.touched = true; state.playing = true; state.paused = false; state.start = now - state.held / (state.speed || 1);
             };
+            // Scripts name a clip by the name it carries in the editor and, for an older
+            // template, by its layer. Both find the same state.
+            layers[clip.name || clip.layer] = state;
+            if (clip.layer && !layers[clip.layer]) layers[clip.layer] = state;
             state.face = new Proxy({}, {
                 get: function (target, name) {
                     if (name === 'name') return state.name;
@@ -422,7 +640,7 @@ const char prelude[] = R"JS(
                     return true;
                 }
             });
-            layers[clip.name] = state; order.push(state);
+            layers[clip.name || clip.layer] = state; order.push(state);
         });
         return (mixers[uid] = { layers: layers, order: order });
     }
@@ -445,9 +663,56 @@ const char prelude[] = R"JS(
     function isVisual(type) { return /Visual$/.test(type) || type === 'Component.Image' || type === 'Component.Text'; }
     function typeMatches(wanted, type) {
         if (wanted === type) return true;
+        // Older scripts name a type without "Component." in front.
+        if (type === 'Component.' + wanted) return true;
+        // A face patch has two names: older templates ask for FaceMaskVisual and the scene
+        // stores the same component as FaceSubVisual (the TeamCelebrate face paints).
+        if ((wanted === 'Component.FaceMaskVisual' && type === 'Component.FaceSubVisual') ||
+            (wanted === 'Component.FaceSubVisual' && type === 'Component.FaceMaskVisual')) return true;
+        if (wanted === 'Component.MeshVisual' && type === 'Component.RenderMeshVisual') return true;
+        if (wanted === 'Component.RenderMeshVisual' && type === 'Component.MeshVisual') return true;
         if (wanted === 'Component.Script') return type === 'Component.ScriptComponent';
         return isVisual(type) && (wanted === 'Component.Visual' || wanted === 'Component.BaseMeshVisual' ||
             wanted === 'Component.MaterialMeshVisual');
+    }
+
+    // A deep copy of a scene object and everything below it, with new UIDs. The
+    // copy exists for scripts; the renderer's scene is still the stored one.
+    // A stored value in which the UIDs of a copied subtree are the copy's (a prefab script's inputs, for one).
+    function withCopiedUids(value, uids) {
+        if (typeof value === 'string') return Object.prototype.hasOwnProperty.call(uids, value) ? uids[value] : value;
+        if (Array.isArray(value)) return value.map(function (item) { return withCopiedUids(item, uids); });
+        if (value && typeof value === 'object') {
+            var out = {};
+            Object.keys(value).forEach(function (key) { out[key] = withCopiedUids(value[key], uids); });
+            return out;
+        }
+        return value;
+    }
+    // Runs one script component; set when the Lens starts (see __lensStart).
+    var startEntry = null;
+    // `uids`, when given, takes the UID of each copy by the UID of what it copies.
+    function cloneHierarchy(sourceUid, parentUid, uids) {
+        var source = D.things[sourceUid];
+        if (!source || source.kind !== 'object') return null;
+        var made = 'created:' + (++created);
+        if (uids) uids[sourceUid] = made;
+        var copy = JSON.parse(JSON.stringify(source));
+        copy.parent = parentUid || null;
+        D.things[made] = copy;
+        copy.components = (copy.components || []).map(function (old) {
+            var component = D.things[old];
+            if (!component) return old;
+            var newUid = 'created:' + (++created);
+            if (uids) uids[old] = newUid;
+            var held = JSON.parse(JSON.stringify(component));
+            held.object = made;
+            D.things[newUid] = held;
+            return newUid;
+        });
+        copy.children = (copy.children || []).map(function (child) { return cloneHierarchy(child, made, uids); }).filter(Boolean);
+        if (!parentUid) D.roots.push(made);
+        return made;
     }
 
     function members(uid, info) {
@@ -458,12 +723,42 @@ const char prelude[] = R"JS(
         };
         if (info.kind === 'component') {
             m.enabled = function () { return info.enabled; };
+            m.setEnabled = function () { return function (value) { info.enabled = !!value; record('property', uid, info.type, 'enabled', !!value); }; };
+            m.destroy = function () { return function () { info.enabled = false; record('property', uid, info.type, 'enabled', false); }; };
             m.getSceneObject = function () { return function () { return thing(info.object); }; };
             m.sceneObject = function () { return thing(info.object); };
             m.getTransform = function () { return function () { return transformOf(info.object); }; };
             if (isVisual(info.type)) {
                 // Where it comes in its camera's drawing order: read from the scene, and followed when set.
                 m.renderOrder = function () { return info.renderOrder || 0; };
+                // The mesh a visual draws, when the scene names one (a face mesh's control
+                // answers with its expression names; this engine's has none).
+                m.mesh = function () { return info.mesh !== undefined ? thing(info.mesh) : null; };
+                // A visual's mesh control, for templates that set a face index or weights
+                // through the visual rather than through `mesh.control`.
+                m.control = function () {
+                    var mesh = info.mesh !== undefined ? thing(info.mesh) : null;
+                    if (mesh && mesh.control) return mesh.control;
+                    // A visual whose mesh is not stored still gets a control object, so a
+                    // template that sets its face index continues; the renderer has no mesh.
+                    var held = state[uid + ':control'];
+                    if (!held)
+                        held = state[uid + ':control'] = { faceIndex: 0, getExpressionNames: function () { return []; },
+                                                          getExpressionWeights: function () { return []; },
+                                                          getBlendShapeNames: function () { return []; } };
+                    return held;
+                };
+                // Screens a mesh to the camera; accepted, the engine's screen quads are its own.
+                m.snap = function () { return function () { return thing(uid); }; };
+                m.setBlendShapeWeight = function () {
+                    return function (name, value) {
+                        var shapes = state[uid + ':shapes'] || (state[uid + ':shapes'] = {});
+                        shapes[String(name)] = +value || 0;
+                        record('property', uid, info.type, String(name), +value || 0);
+                    };
+                };
+                if (info.stretchMode !== undefined)
+                    m.stretchMode = function () { return info.stretchMode; };
                 m.getRenderOrder = function () { return function () { return info.renderOrder || 0; }; };
                 m.setRenderOrder = function () {
                     return function (order) { info.renderOrder = +order || 0; record('property', uid, info.type, 'renderOrder', info.renderOrder); };
@@ -486,7 +781,18 @@ const char prelude[] = R"JS(
                 m.clearMaterials = function () { return function () { info.materials = []; recordMaterials(); }; };
             }
             if (info.type === 'Component.ScriptComponent') {
-                m.api = function () { return apis[uid] || (apis[uid] = {}); };
+                m.api = function () {
+                    var api = apis[uid] || (apis[uid] = {});
+                    // A prefab whose script did not run still has the template's callback
+                    // registration calls; they are accepted and never fire.
+                    if (!api.addCallback) api.addCallback = function () {};
+                    if (!api.removeCallback) api.removeCallback = function () {};
+                    if (!api.addListener) api.addListener = function () {};
+                    if (!api.removeListener) api.removeListener = function () {};
+                    // A template calls this on a picker's script before that script has run.
+                    if (!api.setSliderValue) api.setSliderValue = function () {};
+                    return api;
+                };
                 // Events made on another script component (one a script created, usually) belong to the script that asks.
                 m.createEvent = function () {
                     return function (type) {
@@ -494,10 +800,216 @@ const char prelude[] = R"JS(
                         return makeEvent(type, current);
                     };
                 };
+                m.removeEvent = function () {
+                    return function (event) {
+                        var at = events.indexOf(event);
+                        if (at >= 0) events.splice(at, 1);
+                        if (event) { event.enabled = false; event.callback = null; }
+                    };
+                };
+            }
+            if (info.type === 'Component.ScreenTransform') {
+                // A screen rectangle as the scripts see it: anchors plus a scale, both writable.
+                var st = state[uid + ':st'] || (state[uid + ':st'] = {
+                    scale: new vec3(info.scale && info.scale.length === 3 ? info.scale : [1, 1, 1]),
+                    rotation: info.rotation && info.rotation.length === 4 ? new quat(info.rotation[3], info.rotation[0], info.rotation[1], info.rotation[2]) : quat.quatIdentity(),
+                    anchors: new Rect(info.anchors ? info.anchors.left : -1, info.anchors ? info.anchors.right : 1,
+                                      info.anchors ? info.anchors.bottom : -1, info.anchors ? info.anchors.top : 1),
+                    offsets: new Rect(info.offsets ? info.offsets.left : 0, info.offsets ? info.offsets.right : 0,
+                                      info.offsets ? info.offsets.bottom : 0, info.offsets ? info.offsets.top : 0)
+                });
+                // A script moves an Image by moving its rect (a colour picker's knob follows
+                // the touch this way). Changing the rect in place is what scripts do, so the
+                // methods that change it record it; the scene is then read again with it.
+                if (!st.anchors.__recorded) {
+                    st.anchors.__recorded = true;
+                    st.anchors.setCenter = function (point) {
+                        Rect.prototype.setCenter.call(this, point);
+                        record('property', uid, info.type, 'anchors', this);
+                    };
+                    st.anchors.setSize = function (size) {
+                        Rect.prototype.setSize.call(this, size);
+                        record('property', uid, info.type, 'anchors', this);
+                    };
+                }
+                if (!st.offsets.__recorded) {
+                    st.offsets.__recorded = true;
+                    st.offsets.setCenter = function (point) {
+                        Rect.prototype.setCenter.call(this, point);
+                        record('property', uid, info.type, 'offsets', this);
+                    };
+                    st.offsets.setSize = function (size) {
+                        Rect.prototype.setSize.call(this, size);
+                        record('property', uid, info.type, 'offsets', this);
+                    };
+                }
+                // Screen-space conversions. A ScreenTransform's local space is its anchors
+                // rectangle, x and y from -1 to 1; the chain of ScreenTransforms above it
+                // carries that rectangle to the screen's -1 to 1. The original client's
+                // world point along the way is only used for its x and y, so the screen's
+                // own coordinates stand in for it here.
+                var screenTransformOf = function (objectUid) {
+                    var object = D.things[objectUid];
+                    if (!object) return null;
+                    var components = object.components || [];
+                    for (var i = 0; i < components.length; ++i) {
+                        var component = D.things[components[i]];
+                        if (component && component.type === 'Component.ScreenTransform') return component;
+                    }
+                    return null;
+                };
+                var anchorsRect = function (component) {
+                    var held = state[component.uid + ':st'];
+                    var a = held ? held.anchors : component.anchors;
+                    if (!a) return { cx: 0, cy: 0, hw: 1, hh: 1 };
+                    return { cx: (a.left + a.right) / 2, cy: (a.bottom + a.top) / 2,
+                             hw: (a.right - a.left) / 2, hh: (a.top - a.bottom) / 2 };
+                };
+                // Offsets are in the world units of the orthographic camera above a
+                // transform: its `size` is the screen's height.
+                var offsetUnit = function (objectUid) {
+                    var object = objectUid;
+                    while (object) {
+                        var holder = D.things[object];
+                        if (!holder) break;
+                        var components = holder.components || [];
+                        for (var i = 0; i < components.length; ++i) {
+                            var camera = D.things[components[i]];
+                            if (camera && camera.type === 'Component.Camera' && camera.cameraType === 1 && camera.size > 0)
+                                return { x: 2 / (camera.size * 16 / 9), y: 2 / camera.size };
+                        }
+                        object = holder.parent;
+                    }
+                    return { x: 0, y: 0 };
+                };
+                var transformsAboveOf = function (objectUid) {
+                    var list = [], object = D.things[objectUid] ? D.things[objectUid].parent : null;
+                    while (object) {
+                        var above = screenTransformOf(object);
+                        if (above) list.push(above);
+                        object = D.things[object] ? D.things[object].parent : null;
+                    }
+                    return list;
+                };
+                // A transform's rectangle in its parent's -1..1, anchors and offsets together.
+                // The screen half-span the parent's -1..1 covers is the product of the
+                // transforms above it, so the offsets of each one are divided by it.
+                var rectOfComponent = function (component) {
+                    var r = anchorsRect(component);
+                    var chain = transformsAboveOf(component.object).reverse(), w = 1, h = 1;
+                    for (var i = 0; i < chain.length; ++i) {
+                        var above = anchorsRect(chain[i]), o = chain[i].offsets;
+                        if (o) {
+                            var unit = offsetUnit(chain[i].object);
+                            above.cx += (o.left + o.right) / 2 * unit.x / (w || 1);
+                            above.cy += (o.bottom + o.top) / 2 * unit.y / (h || 1);
+                            above.hw += (o.right - o.left) / 2 * unit.x / (w || 1);
+                            above.hh += (o.top - o.bottom) / 2 * unit.y / (h || 1);
+                        }
+                        w *= above.hw;
+                        h *= above.hh;
+                    }
+                    var o = component.offsets;
+                    if (o) {
+                        var unit = offsetUnit(component.object);
+                        r.cx += (o.left + o.right) / 2 * unit.x / (w || 1);
+                        r.cy += (o.bottom + o.top) / 2 * unit.y / (h || 1);
+                        r.hw += (o.right - o.left) / 2 * unit.x / (w || 1);
+                        r.hh += (o.top - o.bottom) / 2 * unit.y / (h || 1);
+                    }
+                    return r;
+                };
+                var rectOf = function () { return rectOfComponent(info); };
+                var localToParent = function (point) {
+                    var r = rectOf();
+                    return new vec2(r.cx + point.x * r.hw, r.cy + point.y * r.hh);
+                };
+                var parentToLocal = function (point) {
+                    var r = rectOf();
+                    return new vec2(r.hw ? (point.x - r.cx) / r.hw : 0, r.hh ? (point.y - r.cy) / r.hh : 0);
+                };
+                var transformsAbove = function () { return transformsAboveOf(info.object); };
+                var localToScreen = function (point) {
+                    var at = localToParent(point), above = transformsAbove();
+                    for (var i = 0; i < above.length; ++i) {
+                        var r = rectOfComponent(above[i]);
+                        at = new vec2(r.cx + at.x * r.hw, r.cy + at.y * r.hh);
+                    }
+                    return at;
+                };
+                var screenToParent = function (point) {
+                    var above = transformsAbove().reverse(), at = point;
+                    for (var i = 0; i < above.length; ++i) {
+                        var r = rectOfComponent(above[i]);
+                        at = new vec2(r.hw ? (at.x - r.cx) / r.hw : 0, r.hh ? (at.y - r.cy) / r.hh : 0);
+                    }
+                    return at;
+                };
+                m.localPointToScreenPoint = function () { return function (point) { return localToScreen(point); }; };
+                m.localPointToWorldPoint = function () { return function (point) { var at = localToScreen(point); return new vec3(at.x, at.y, 0); }; };
+                m.screenPointToParentPoint = function () { return function (point) { return screenToParent(point); }; };
+                m.worldPointToParentPoint = function () { return function (point) { return screenToParent(new vec2(point.x, point.y)); }; };
+                m.screenPointToLocalPoint = function () {
+                    return function (point) {
+                        var above = transformsAbove().reverse(), at = point;
+                        for (var i = 0; i < above.length; ++i) {
+                            var r = rectOfComponent(above[i]);
+                            at = new vec2(r.hw ? (at.x - r.cx) / r.hw : 0, r.hh ? (at.y - r.cy) / r.hh : 0);
+                        }
+                        return parentToLocal(at);
+                    };
+                };
+                m.worldPointToLocalPoint = function () {
+                    return function (point) {
+                        var above = transformsAbove().reverse(), at = new vec2(point.x, point.y);
+                        for (var i = 0; i < above.length; ++i) {
+                            var r = rectOfComponent(above[i]);
+                            at = new vec2(r.hw ? (at.x - r.cx) / r.hw : 0, r.hh ? (at.y - r.cy) / r.hh : 0);
+                        }
+                        return parentToLocal(at);
+                    };
+                };
+                m.scale = function () { return st.scale; };
+                m.anchors = function () { return st.anchors; };
+                m.offsets = function () { return st.offsets; };
+                // The rectangle's centre in its parent's coordinates; a script that sets a
+                // new one is recorded like the anchors it would move.
+                m.position = function () { var r = rectOf(); return new vec2(r.cx, r.cy); };
+                // A quaternion, as the scene stores it. The renderer does not turn rectangles by it yet.
+                m.rotation = function () { return state[uid + ':rotation'] !== undefined ? state[uid + ':rotation'] : st.rotation; };
+                m.isInScreenHierarchy = function () { return function () { return true; }; };
+                m.containsScreenPoint = function () {
+                    return function (point) {
+                        var local = m.screenPointToLocalPoint()(point);
+                        return local.x >= -1 && local.x <= 1 && local.y >= -1 && local.y <= 1;
+                    };
+                };
             }
             if (info.type === 'Component.SpriteVisual' && info.fillMode !== undefined) {
                 // How the picture fills the sprite (0 fit, 1 fill, 2 stretch), as the scene stores it.
                 m.fillMode = function () { return info.fillMode; };
+            }
+            if (info.type === 'Component.SpriteAligner') {
+                m.size = function () { return state[uid + ':size'] || new vec2(1, 1); };
+                m.bindingPoint = function () { return state[uid + ':binding'] || new vec2(0.5, 0.5); };
+            }
+            if (info.type === 'Component.Text') {
+                // Outline and drop shadow colours a text script may read or set; the
+                // engine's text drawing keeps its own.
+                var textSettings = function (name) {
+                    return state[uid + ':' + name] || (state[uid + ':' + name] = {
+                        enabled: true, size: 0.05,
+                        fill: { color: new vec4(0, 0, 0, 1), enabled: true },
+                        outline: { color: new vec4(0, 0, 0, 1), enabled: true },
+                        shadow: { color: new vec4(0, 0, 0, 1), enabled: true }
+                    });
+                };
+                m.outlineSettings = function () { return textSettings('outlineSettings'); };
+                m.dropshadowSettings = function () { return textSettings('dropshadowSettings'); };
+                m.backgroundSettings = function () { return textSettings('backgroundSettings'); };
+                m.textFill = function () { return state[uid + ':textFill'] || new vec4(1, 1, 1, 1); };
+                m.rotation = function () { return state[uid + ':rotation'] !== undefined ? state[uid + ':rotation'] : quat.quatIdentity(); };
+                m.textOutlineAlpha = function () { return state[uid + ':outlineAlpha'] !== undefined ? state[uid + ':outlineAlpha'] : 1; };
             }
             if (info.type === 'Component.LiquifyVisual') {
                 // Until a script sets them, the scene's own values.
@@ -515,44 +1027,173 @@ const char prelude[] = R"JS(
                 };
                 m.getFeatureNames = function () { return function () { return Object.keys(info.features || {}); }; };
             }
+            if (info.type === 'Component.BlendShapes') {
+                // The engine's meshes are not driven by a blendshape basis, so a script's
+                // blendshape value is held and reported but changes no geometry.
+                var shapes = state[uid + ':shapes'] || (state[uid + ':shapes'] = {});
+                m.setBlendShape = function () {
+                    return function (name, value) { shapes[String(name)] = +value || 0; record('property', uid, info.type, String(name), +value || 0); };
+                };
+                m.getBlendShape = function () { return function (name) { return shapes[String(name)] || 0; }; };
+                m.getBlendShapeNames = function () { return function () { return Object.keys(shapes); }; };
+            }
             if (info.type === 'Component.AnimationMixer') {
-                var layerOf = function (name) { var mixer = mixerOf(uid, info); return mixer.layers[name] || null; };
-                var onLayer = function (action) {
+                var layerOf = function (name) {
+                    var mixer = mixerOf(uid, info);
+                    // An old mixer keeps a single unnamed clip while the script uses a name
+                    // from its own template ("Layer0", "IDLE_1_29"): answer with that one.
+                    return mixer.layers[name] || (mixer.order.length === 1 ? mixer.order[0] : null);
+                };
+                // Starting a clip the mixer does not have is an error. Stopping, pausing,
+                // weighting or asking about one is not: a template stops its "None" sentinel
+                // before it starts the first real clip (the ScanGround monster does), and the
+                // original client lets that pass.
+                var onLayer = function (action, missing) {
                     return function () {
                         return function (name, a, b, c) {
                             var state = layerOf(name);
-                            if (!state) throw unsupported('an animation layer the mixer does not have: ' + name);
+                            if (!state) {
+                                if (missing === 'throw') throw unsupported('an animation layer the mixer does not have: ' + name);
+                                return missing === 'weight' ? 0 : undefined;
+                            }
                             return action(state, a, b, c);
                         };
                     };
                 };
                 m.getLayer = function () { return function (name) { var state = layerOf(name); return state ? state.face : null; }; };
                 m.getLayers = function () { return function () { return mixerOf(uid, info).order.map(function (state) { return state.face; }); }; };
-                m.start = onLayer(function (state, offset, cycles) { state.begin(offset, cycles); });
-                m.startWithCallback = onLayer(function (state, offset, cycles, callback) { state.begin(offset, cycles, callback); });
-                m.stop = onLayer(function (state) { state.halt(false); });
-                m.pause = onLayer(function (state) { state.halt(true); });
-                m.resume = onLayer(function (state) { state.goOn(); });
-                m.setWeight = onLayer(function (state, weight) { state.weight = +weight; state.touched = true; });
-                m.getWeight = onLayer(function (state) { return state.weight; });
+                m.start = onLayer(function (state, offset, cycles) { state.begin(offset, cycles); }, 'throw');
+                m.startWithCallback = onLayer(function (state, offset, cycles, callback) { state.begin(offset, cycles, callback); }, 'throw');
+                m.stop = onLayer(function (state) { state.halt(false); }, 'ignore');
+                m.pause = onLayer(function (state) { state.halt(true); }, 'ignore');
+                m.resume = onLayer(function (state) { state.goOn(); }, 'ignore');
+                m.setWeight = onLayer(function (state, weight) { state.weight = +weight; state.touched = true; }, 'ignore');
+                m.getWeight = onLayer(function (state) { return state.weight; }, 'weight');
                 m.autoplay = function () { return !!info.autoplay; };
+            }
+            if (info.type === 'Component.LightSource') {
+                // The layer a light draws on; the renderer's lights do not filter by it yet.
+                m.renderLayer = function () { return layerSet(info.layers || 0); };
+                m.setRenderLayer = function () {
+                    return function (layer) { info.layers = layerNumber(layer); record('property', uid, info.type, 'renderLayer', info.layers); };
+                };
+                m.colorRenderLayer = function () { return layerSet(info.layers || 0); };
             }
             if (info.type === 'Component.Camera') {
                 // As stored in the scene. A script's own changes are recorded and not followed by the renderer.
                 m.type = function () { return info.cameraType || 0; };
+                m.renderLayer = function () { return layerSet(info.layers || 0); };
                 m.renderOrder = function () { return info.renderOrder || 0; };
+                m.renderTarget = function () { return info.renderTarget ? thing(info.renderTarget) : null; };
                 m.colorRenderTargets = function () { return attachmentsOf(uid, info); };
                 m.supportedColorRenderTargetCount = function () { return 2; };
+                m.isCameraInPortal = function () { return function () { return false; }; };
+                m.project = function () {
+                    return function (point) {
+                        var at = worldOf(info.object, 'Camera.project');
+                        var local = at.r.invert().multiplyVec3(point.sub(at.p));
+                        var aspect = 1280 / 720;
+                        var fov = (info.fov || 60) * Math.PI / 180;
+                        var x, y;
+                        if (info.cameraType === 1) {
+                            var half = (info.size || 10) / 2;
+                            x = local.x / (half * aspect); y = local.y / half;
+                        } else {
+                            var f = 1 / Math.tan(fov / 2), depth = -local.z;
+                            if (depth <= 1e-6) return new vec2(0, 0);
+                            x = local.x * f / (depth * aspect); y = local.y * f / depth;
+                        }
+                        return new vec3(x * 0.5 + 0.5, 0.5 - y * 0.5, 0);
+                    };
+                };
+                m.worldSpaceToScreenSpace = m.project;
+                m.screenSpaceToWorldSpace = function () {
+                    return function (point) {
+                        var at = worldOf(info.object, 'Camera.screenSpaceToWorldSpace');
+                        var aspect = 1280 / 720, depth = -(point.z || 100);
+                        var x, y;
+                        if (info.cameraType === 1) {
+                            var half = (info.size || 10) / 2;
+                            x = (point.x * 2 - 1) * half * aspect; y = (1 - point.y * 2) * half;
+                        } else {
+                            var f = Math.tan((info.fov || 60) * Math.PI / 360);
+                            x = (point.x * 2 - 1) * (-depth) * f * aspect; y = (1 - point.y * 2) * (-depth) * f;
+                        }
+                        return at.p.add(at.r.multiplyVec3(new vec3(x, y, depth)));
+                    };
+                };
+                // The reverse of `project`: a point in the picture back into the world.
+                m.unproject = m.screenSpaceToWorldSpace;
                 ['fov', 'size', 'near', 'far'].forEach(function (name) {
                     if (info[name] !== undefined) m[name] = function () { return info[name]; };
                 });
+                m.fov = function () { return info.fov !== undefined ? info.fov : 60; };
                 m.aspect = function () { return 1280 / 720; };
             }
             // Which face it belongs to, as the scene has it. A script's change is recorded and not followed.
             if (info.faceIndex !== undefined) m.faceIndex = function () { return info.faceIndex; };
             if (info.type === 'Component.Head') {
-                // Faces in the picture, as far as this head knows: its own face, once tracking has placed it.
-                m.getFacesCount = function () { return function () { return trackedPlaces[info.object] ? 1 : 0; }; };
+                // Faces in the picture: what tracking found in the last frame; before the renderer has
+                // said, this head's own face once tracking has placed it.
+                m.getFacesCount = function () {
+                    return function () { return trackedFaces ? trackedFaces.length : trackedPlaces[info.object] ? 1 : 0; };
+                };
+                // One of its face's tracked points on the screen, x and y from 0 to 1 with y from the top.
+                // The tracker has the first 75 of the original's 93; with no such face the answer is the corner.
+                m.getLandmark = function () {
+                    return function (index) {
+                        index = +index;
+                        if (!(index >= 0 && index < 75) || index !== Math.floor(index)) throw unsupported('Head.getLandmark of point ' + index);
+                        var set = state[uid] && state[uid].faceIndex;
+                        var face = trackedFaces && trackedFaces[set !== undefined ? +set : info.faceIndex || 0];
+                        return face ? new vec2(face[index * 2], face[index * 2 + 1]) : new vec2(0, 0);
+                    };
+                };
+                // The engine's head has no expression basis, so the request is accepted and nothing changes.
+                m.setNeedsExpressionWeights = function () { return function () {}; };
+                m.getExpressionWeightByName = function () { return function () { return 0; }; };
+                // The older names. `getPosition2d` is taken to answer as `getLandmark` does, and `getSize` with
+                // the face's extent on a screen that runs from -1 to 1 (twice the extent in those 0-to-1 units):
+                // the one template that uses them ("lipsFix": lip gap over half the size's y, under 0.03) then
+                // makes the same test as its successor (lip gap over forehead to chin, under 0.03).
+                m.getPosition2d = m.getLandmark;
+                m.getSize = function () {
+                    return function () {
+                        var set = state[uid] && state[uid].faceIndex;
+                        var face = trackedFaces && trackedFaces[set !== undefined ? +set : info.faceIndex || 0];
+                        if (!face) return new vec2(0, 0);
+                        var left = 1 / 0, right = -1 / 0, top = 1 / 0, bottom = -1 / 0;
+                        for (var i = 0; i + 1 < face.length; i += 2) {
+                            left = Math.min(left, face[i]); right = Math.max(right, face[i]);
+                            top = Math.min(top, face[i + 1]); bottom = Math.max(bottom, face[i + 1]);
+                        }
+                        return new vec2(2 * (right - left), 2 * (bottom - top));
+                    };
+                };
+                m.setAttachmentPointType = function () {
+                    return function (type) { record('property', uid, info.type, 'attachmentPointType', +type || 0); };
+                };
+                // The point the barycentric weights select. The engine has no per-face
+                // vertex table, so the tracked head's own place stands in for it.
+                m.getBarycentricPos = function () {
+                    return function (weights) {
+                        var place = trackedPlaces[info.object];
+                        return place ? copyVec(place.p) : new vec3(0, 0, 0);
+                    };
+                };
+                m.getPosition = function () {
+                    return function () {
+                        var place = trackedPlaces[info.object];
+                        return place ? copyVec(place.p) : new vec3(0, 0, 0);
+                    };
+                };
+                m.getRotation = function () {
+                    return function () {
+                        var place = trackedPlaces[info.object];
+                        return place ? copyQuat(place.r) : quat.quatIdentity();
+                    };
+                };
+                m.getScale = function () { return function () { return new vec3(1, 1, 1); }; };
             }
             if (info.type === 'Component.HintsComponent') {
                 // Hints are the phone app's own captions ("open your mouth"); none are shown here.
@@ -564,6 +1205,13 @@ const char prelude[] = R"JS(
                 m.requestDeviceTrackingMode = function () { return function () {}; };
                 m.isDeviceTrackingModeSupported = function () { return function () { return false; }; };
                 m.rotationOptions = function () { return {}; };
+                m.surfaceOptions = function () { return {}; };
+                m.worldTrackingCapabilities = function () { return { hasWorldMesh: false, hasSurfaceTracking: false }; };
+                // A ray cast answers with a list of hits; there is no world mesh here, so
+                // the list is empty (a null answer would crash a template that compares
+                // the hit count with false: ScanGround's null != false is true).
+                m.raycastWorldMesh = function () { return function () { return []; }; };
+                m.raycastSurfaces = function () { return function () { return []; }; };
             }
             if (info.type === 'Component.LookAtComponent') {
                 // Its settings by the scripting names. Setting one is followed by the renderer and by this host.
@@ -572,6 +1220,65 @@ const char prelude[] = R"JS(
                 m.lookAtMode = function () { return info.lookAtMode; };
                 m.target = function () { return thing(info.target || null); };
                 m.offsetRotation = function () { var o = info.offsetRotation || [0, 0, 0, 1]; return new quat(o[3], o[0], o[1], o[2]); };
+            }
+            if (info.type === 'Component.ObjectTracking' || info.type === 'Component.MarkerTrackingComponent' ||
+                info.type === 'Component.WorldTracking' || info.type === 'Component.ObjectTracking3D') {
+                // Tracking is not run here; the calls are accepted and the events never fire.
+                m.onObjectFound = function () { return function () {}; };
+                m.onObjectLost = function () { return function () {}; };
+                m.onMarkerFound = function () { return function () {}; };
+                m.onMarkerLost = function () { return function () {}; };
+                m.registerDescriptorStart = function () { return function () {}; };
+                m.registerDescriptorCancel = function () { return function () {}; };
+                m.requestDeviceTrackingMode = function () { return function () {}; };
+                m.isDeviceTrackingModeSupported = function () { return function () { return false; }; };
+                m.rotationOptions = function () { return {}; };
+                m.surfaceOptions = function () { return {}; };
+                m.isTracking = function () { return function () { return false; }; };
+                m.isAttachmentPointTracking = function () { return function () { return false; }; };
+                m.marker = function () {
+                    return { height: 1, width: 1, getAspectRatio: function () { return 1; } };
+                };
+            }
+            if (info.type === 'Component.RectangleSetter') {
+                m.setRect = function () { return function (rect) { state[uid + ':rect'] = rect; record('property', uid, info.type, 'rect', rect); }; };
+                m.rect = function () { return state[uid + ':rect'] || null; };
+            }
+            if (info.type === 'Component.ScreenRegionComponent') {
+                // The screen rectangle the original uses for capture and preview regions.
+                m.getRect = function () { return function () { return state[uid + ':rect'] || new Rect(-1, 1, -1, 1); }; };
+                m.region = function () { return state[uid + ':region'] !== undefined ? state[uid + ':region'] : 0; };
+            }
+            if (info.type === 'Component.Physics.BodyComponent' || info.type === 'Component.Physics.ColliderComponent' ||
+                info.type === 'Physics.ColliderComponent') {
+                // What a collider reports on. Physics is not run here; the filter is an object
+                // a script writes its settings into, so asking for it cannot fail.
+                m.overlapFilter = function () {
+                    return state[uid + ':overlapFilter'] || (state[uid + ':overlapFilter'] = {
+                        includeStatic: true, includeDynamic: true, includeIntangible: true,
+                        includeDynamic3D: true, includeDynamic2D: true
+                    });
+                };
+                m.onCollisionEnter = function () { return function () {}; };
+                m.onCollisionStay = function () { return function () {}; };
+                m.onCollisionExit = function () { return function () {}; };
+                // Overlap events are handler objects a script adds to; no overlap happens here.
+                ['onOverlapEnter', 'onOverlapStay', 'onOverlapExit'].forEach(function (name) {
+                    m[name] = function () {
+                        return state[uid + ':' + name] || (state[uid + ':' + name] = {
+                            enabled: true, add: function () {}, remove: function () {}, clear: function () {}, trigger: function () {}
+                        });
+                    };
+                });
+            }
+            if (info.type === 'Component.ManipulateComponent') {
+                // Drag limits the scene sets. The engine has no pointer drag; the values
+                // are answered so a script that reads them keeps running.
+                ['minDistance', 'maxDistance'].forEach(function (name) {
+                    m[name] = function () { return info[name] !== undefined ? info[name] : 0; };
+                });
+                m.enableManipulateType = function () { return function () {}; };
+                m.isManipulateTypeEnabled = function () { return function () { return true; }; };
             }
             if (info.type === 'Component.HairVisual') {
                 // The original client had the hardware for simulated hair, and scripts decide by this
@@ -598,39 +1305,198 @@ const char prelude[] = R"JS(
                 // Nothing is ever held down here: a tap comes and goes within one call.
                 m.isSelected = function () { return false; };
                 m.isHovered = function () { return false; };
+                m.isFocused = function () { return false; };
+                // A handler is an event a script adds to (`.onTap.add(fn)`); nothing is
+                // delivered through it here, so the list is accepted and stays empty.
+                var handler = function (name) {
+                    return state[uid + ':on:' + name] || (state[uid + ':on:' + name] = {
+                        enabled: true, add: function () {}, remove: function () {}, clear: function () {},
+                        trigger: function () {}, bind: function () {}, unbind: function () {}
+                    });
+                };
+                ['onTap', 'onTouchStart', 'onTouchEnd', 'onTouchMove', 'onFocusStart', 'onFocusEnd',
+                 'onHoverStart', 'onHoverEnd', 'onLongPress'].forEach(function (name) {
+                    m[name] = function () { return handler(name); };
+                });
+            }
+            if (info.type === 'Component.MLComponent') {
+                // Model loading is not run here; the callbacks are accepted and never fire.
+                m.onLoadingFinished = function () { return function () {}; };
+                m.onLoadingFailed = function () { return function () {}; };
+                m.load = function () { return function () {}; };
+                m.build = function () { return function () {}; };
+                m.isLoaded = function () { return false; };
+                // The model the scene names, if any: a template only checks that one is set
+                // before it describes its inputs, so a model asset stands for it here.
+                m.model = function () { return state[uid + ':model'] || { name: info.name || 'model' }; };
+                m.setModel = function () { return function (value) { state[uid + ':model'] = value; }; };
+                // A scheduled run never happens, but a script that asks for one keeps its flow.
+                m.runScheduled = function () { return function () {}; };
+                m.frameTiming = function () { return state[uid + ':frameTiming'] || 0; };
+                // An input or output carries a named value; only the call shape is answered.
+                var ioOf = function (key, name) {
+                    var held = state[uid + ':io:' + key] || (state[uid + ':io:' + key] = {
+                        name: name, shape: new vec3(1, 1, 1), mode: 0, texture: null,
+                        data: { set: function () {}, get: function () { return 0; } },
+                        floatValue: 0, intValue: 0, boolValue: false
+                    });
+                    return held;
+                };
+                m.getInputs = function () { return function () { return [ioOf('in:0', '')]; }; };
+                m.getOutputs = function () { return function () { return [ioOf('out:0', '')]; }; };
+                m.getInput = function () { return function (name) { return ioOf('in:' + name, name); }; };
+                m.getOutput = function () { return function (name) { return ioOf('out:' + name, name); }; };
+                m.setInput = function () { return function () {}; };
+            }
+            if (info.type === 'Component.AudioChainComponent') {
+                var silentCall = function () { return function () {}; };
+                m.setParameter = silentCall; m.setInput = silentCall; m.setOutput = silentCall;
+                m.play = silentCall; m.stop = silentCall;
+                m.getParameter = function () { return function () { return 0; }; };
+            }
+            if (info.type === 'Component.VFXComponent') {
+                m.asset = function () { return state[uid + ':asset'] || null; };
+                m.setAsset = function () { return function (asset) { state[uid + ':asset'] = asset; record('property', uid, info.type, 'asset', asset); }; };
+            }
+            if (info.type === 'Component.ParticlesVisual') {
+                // Particles are not drawn by this engine; the calls a script makes are accepted.
+                var particlesCall = function () { return function () {}; };
+                m.play = particlesCall; m.stop = particlesCall; m.pause = particlesCall;
+                m.restart = particlesCall; m.clear = particlesCall; m.setEnabled = particlesCall;
+                m.isPlaying = function () { return false; };
+                m.getDuration = function () { return 0; };
+            }
+            if (info.type === 'Component.DataComponent') {
+                // A data provider would fill the component from a service; there is none here,
+                // and a script that finds no user data stops its own display.
+                m.activateProvider = function () { return function () {}; };
+                m.getData = function () { return function () { return null; }; };
             }
         } else if (info.kind === 'object') {
             var matching = function (type) {
-                return info.components.filter(function (c) { return typeMatches(type, D.things[c].type); }).map(thing);
+                var list = info.components.filter(function (c) { return typeMatches(type, D.things[c].type); }).map(thing);
+                // A prefab's stored subtree is not copied when it is instantiated, so a
+                // script component the template expects there is given as an empty one:
+                // its `api` exists, and the template reports the missing tracker instead
+                // of the host ending the whole script.
+                if (!list.length && info.prefab && typeMatches(type, 'Component.ScriptComponent')) {
+                    var made = 'created:' + (++created);
+                    D.things[made] = { kind: 'component', type: 'Component.ScriptComponent', name: '', object: uid, enabled: true, materials: [] };
+                    info.components.push(made);
+                    list.push(thing(made));
+                }
+                return list;
             };
             m.enabled = function () { return info.enabled; };
+            m.layer = function () { return layerSet(info.layers || 0); };
             m.getTransform = function () { return function () { return transformOf(uid); }; };
+            // A destroyed object is hidden: the scene's enabled flag is what the renderer follows.
+            m.destroy = function () {
+                return function () { info.enabled = false; record('property', uid, 'SceneObject', 'enabled', false); };
+            };
+            // The older trigger API: a per-object trigger that scripts replace with their own.
+            m.trigger = function () {
+                return state[uid + ':trigger'] || (state[uid + ':trigger'] = {
+                    callback: undefined, active: false,
+                    isActive: function () { return this.active; },
+                    reset: function () { this.active = false; if (this.callback) { this.callback.enabled = false; this.callback = undefined; } },
+                    start: function (params) { this.active = true; this.params = params; }
+                });
+            };
             // A component made by a script exists for scripts only: the renderer draws nothing for it.
             m.createComponent = function () {
                 return function (type) {
                     // Scripts name a type with or without "Component." in front.
                     if (typeof type === 'string' && type.indexOf('.') < 0 && creatable.indexOf('Component.' + type) >= 0) type = 'Component.' + type;
+                    if (type === 'Component.Hints') type = 'Component.HintsComponent'; // the older name
+                    if (type === 'Component.Script') type = 'Component.ScriptComponent';
                     if (creatable.indexOf(type) < 0) throw unsupported('SceneObject.createComponent of ' + type);
                     var made = 'created:' + (++created);
                     D.things[made] = { kind: 'component', type: type, name: '', object: uid, enabled: true, materials: [] };
+                    // A head a script makes follows the first face until the script says otherwise.
+                    if (type === 'Component.Head') D.things[made].faceIndex = 0;
                     info.components.push(made);
-                    if (type === 'Component.Camera' || type === 'Component.PostEffectVisual') record('create', made, type, '', thing(uid));
+                    if (type === 'Component.Camera' || type === 'Component.PostEffectVisual' || type === 'Component.Head')
+                        record('create', made, type, '', thing(uid));
                     return thing(made);
                 };
             };
             m.setRenderLayer = function () {
-                return function (layer) { record('property', uid, 'SceneObject', 'layer', Math.pow(2, +layer || 0)); };
+                return function (layer) { info.layers = Math.pow(2, +layer || 0); record('property', uid, 'SceneObject', 'layer', info.layers); };
             };
-            m.getRenderLayer = function () { return function () { return 0; }; };
+            // The older call: the number of the (lowest) layer the object is on.
+            m.getRenderLayer = function () {
+                return function () { var n = 0; for (var mask = info.layers || 1; mask >= 2 && mask % 2 < 1; mask = Math.floor(mask / 2)) ++n; return n; };
+            };
             m.getComponent = function () { return function (type) { return matching(type)[0] || null; }; };
             m.getFirstComponent = m.getComponent; // the older name of the same call
             m.getComponents = function () { return matching; };
             m.getComponentCount = function () { return function (type) { return matching(type).length; }; };
             m.getComponentByIndex = function () { return function (type, i) { return matching(type)[i] || null; }; };
             m.getChildrenCount = function () { return function () { return info.children.length; }; };
+            m.copyWholeHierarchy = function () {
+                return function (source) {
+                    var uidOf = source && source.__uid !== undefined ? source.__uid : source;
+                    var uids = {};
+                    var made = cloneHierarchy(uidOf, uid, uids);
+                    if (!made) return null;
+                    info.children.push(made);
+                    record('create', made, 'SceneObject', D.things[made].name, thing(uid));
+                    // For the renderer, which copies the stored subtree under the same UIDs (see LensSceneWrites::Graft).
+                    record('graft', made, 'SceneObject', uidOf, JSON.stringify({ owner: uid, uids: uids }));
+                    return thing(made);
+                };
+            };
+            // The newer name: a copy of another object's subtree, added under this one.
+            m.copySceneObject = m.copyWholeHierarchy;
+            // The same copy, with the materials it uses. The renderer draws the stored
+            // materials of the copy, so the materials are not cloned here.
+            m.copyWholeHierarchyAndAssets = m.copyWholeHierarchy;
+            m.descriptionString = function () { return info.name || ''; };
+            m.getAllComponents = function () {
+                return function () { return (info.components || []).map(thing); };
+            };
             m.getChild = function () { return function (i) { return thing(info.children[i]); }; };
+            m.setParent = function () {
+                return function (parent) {
+                    var uidOf = parent && parent.__uid !== undefined ? parent.__uid : null;
+                    info.parent = uidOf;
+                    record('property', uid, 'SceneObject', 'parent', uidOf);
+                };
+            };
             m.hasParent = function () { return function () { return !!info.parent; }; };
             m.getParent = function () { return function () { return thing(info.parent); }; };
+        } else if (info.type === 'Asset.ObjectPrefab' || info.type === 'Asset.Prefab') {
+            // An object made from a prefab: scripts get a scene object of their own and
+            // add what they need. The prefab's stored subtree is not copied here.
+            m.instantiate = function () {
+                return function (parent) {
+                    // The prefab's stored object, copied with everything below it: its script
+                    // components then run as the scene's do at start, so that what they put
+                    // on `script.api` is there when instantiate returns.
+                    if (info.root && D.things[info.root]) {
+                        var above = parent && parent.__uid !== undefined && D.things[parent.__uid] ? parent.__uid : null;
+                        var uids = {};
+                        var copy = cloneHierarchy(info.root, above, uids);
+                        if (above) D.things[above].children.push(copy);
+                        record('create', copy, 'SceneObject', D.things[copy].name, above ? thing(above) : null);
+                        record('graft', copy, 'SceneObject', uid, JSON.stringify({ owner: above || '', uids: uids }));
+                        (D.prefabScripts || []).forEach(function (entry) {
+                            if (startEntry && Object.prototype.hasOwnProperty.call(uids, entry.component)) startEntry(withCopiedUids(entry, uids));
+                        });
+                        return thing(copy);
+                    }
+                    var made = 'created:' + (++created);
+                    D.things[made] = { kind: 'object', type: 'SceneObject', name: info.name || 'Prefab Instance', enabled: true,
+                                       components: [], children: [], parent: parent && parent.__uid !== undefined ? parent.__uid : null,
+                                       position: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1], prefab: true };
+                    var owner = parent && parent.__uid !== undefined ? parent.__uid : null;
+                    if (owner && D.things[owner]) D.things[owner].children.push(made);
+                    else D.roots.push(made);
+                    record('create', made, 'SceneObject', D.things[made].name, owner ? thing(owner) : null);
+                    return thing(made);
+                };
+            };
         } else if (info.type === 'Asset.Material') {
             m.mainPass = function () { return passProxy(null, uid); };
             m.getPass = function () {
@@ -640,6 +1506,11 @@ const char prelude[] = R"JS(
                 };
             };
             m.getPassCount = function () { return function () { return 1; }; };
+            m.isSame = function () { return function (other) { return !!other && other.__uid === uid; }; };
+            // Render state a script may read from the material itself.
+            ['depthTest', 'depthWrite', 'twoSided', 'blendMode', 'cullMode'].forEach(function (name) {
+                m[name] = function () { return state[uid + ':' + name] !== undefined ? state[uid + ':' + name] : (name === 'depthTest' || name === 'depthWrite' ? true : 0); };
+            });
             // A copy with its own pass: what the original's pass holds now, including what scripts set.
             m.clone = function () {
                 return function () {
@@ -658,17 +1529,69 @@ const char prelude[] = R"JS(
         } else if (info.type === 'Asset.AudioTrackAsset') {
             // No sound is played; a track has no provider to ask about.
             m.control = function () { return null; };
+        } else if (info.type === 'Asset.RenderMesh') {
+            // A mesh asset's control gives the expressions a face mesh carries. This
+            // engine's mesh has no expression basis, so the lists are empty and a
+            // script that sets weights has them accepted.
+            m.control = function () {
+                var weights = state[uid + ':weights'] || (state[uid + ':weights'] = {});
+                return {
+                    getExpressionNames: function () { return []; },
+                    getExpressionWeights: function () { return []; },
+                    getBlendShapeNames: function () { return []; },
+                    getBlendShapeWeights: function () { return []; },
+                    setExpressionWeights: function () {},
+                    setBlendShapeWeights: function () {},
+                    getWeight: function (name) { return weights[String(name)] || 0; },
+                    setWeight: function (name, value) { weights[String(name)] = +value || 0; }
+                };
+            };
+            // The mesh's bounds: the engine's meshes are not measured here, so a unit
+            // cube stands in, which is what scripts that scale by it expect.
+            m.aabbMin = function () { return new vec3(-0.5, -0.5, -0.5); };
+            m.aabbMax = function () { return new vec3(0.5, 0.5, 0.5); };
+            // A mesh a script built: how many vertices and indices it last said it has.
+            m.getVerticesCount = function () { return function () { return info.vertexCount || 0; }; };
+            m.getIndicesCount = function () { return function () { return info.indexCount || 0; }; };
         } else if (info.type === 'Asset.Texture') {
             // A picture file's own size; anything else (camera, masks, render targets) is frame-sized.
             var width = function () { return info.width || 1280; }, height = function () { return info.height || 720; };
             m.getWidth = function () { return width; };
             m.getHeight = function () { return height; };
+            // A texture a script copies a frame into answers with itself; the renderer has no copy pass yet.
+            m.copyFrame = function () { return function () { return thing(uid); }; };
             m.control = function () {
                 return new Proxy({}, {
                     get: function (target, name) {
                         if (name === 'getWidth') return width;
                         if (name === 'getHeight') return height;
+                        // A provider of this engine's own (a texture a script copies from) has no
+                        // held settings; answering nothing lets a script assign it rather than fail.
+                        if (name === '__held' || name === '__keys' || name === '__uid') return undefined;
+                        // Storing a provider asks (through toPlain) whether it is a rectangle.
+                        if (name === 'left' || name === 'right' || name === 'bottom' || name === 'top') return undefined;
+                        if (name === 'isLoaded') return function () { return true; };
+                        // A still picture is no animated provider; scripts ask before driving one.
+                        if (name === 'isOfType') return function () { return false; };
+                        if (name === 'isPlaying' || name === 'isPaused') return function () { return false; };
+                        if (name === 'getMaskPercentage') return function () { return 0; };
+                        if (name === 'setMaskPercentageEnabled' || name === 'setMaskPercentage') return function () {};
+                        if (name === 'copyFrame') return function () { return thing(uid); };
                         if (name === 'getAspect') return function () { return width() / height(); };
+                        if (name === 'getFrameCount' || name === 'getCurrentFrame' || name === 'getFramesCount' ||
+                            name === 'getCurrentPlayingFrame')
+                            return function () { return 0; };
+                        if (name === 'getDuration') return function () { return 0; };
+                        // A still picture has no playback status; `!!control.getStatus` is
+                        // how a script tells a video texture from this one.
+                        if (name === 'getStatus') return undefined;
+                        if (name === 'getDepth') return function () { return 0; };
+                        if (name === 'setFeatheringEnabled' || name === 'setFeatherSharpness' || name === 'setGuidedFilterEnabled' || name === 'setOnFinish') return function () {};
+                        // Playback control for an animated picture. It is accepted; the
+                        // texture keeps following the clock, as the renderer has no per-texture clock.
+                        if (name === 'pauseAtFrame' || name === 'resume' || name === 'play' || name === 'stop' ||
+                            name === 'setPlaybackRate' || name === 'setFrame')
+                            return function () {};
                         if (typeof name !== 'string') return undefined;
                         throw unsupported('TextureProvider.' + name);
                     }
@@ -706,6 +1629,18 @@ const char prelude[] = R"JS(
                     return true;
                 }
                 if (name === 'renderOrder' && info.kind === 'component') info.renderOrder = +value || 0;
+                if (info.type === 'Component.ScreenTransform' && (name === 'scale' || name === 'anchors' || name === 'offsets')) {
+                    var st = state[uid + ':st'];
+                    if (st) st[name] = value;
+                    record('property', uid, info.type, name, value);
+                    return true;
+                }
+                // A rotation a script gives a screen rectangle or a text is a quaternion, read back as one.
+                if ((info.type === 'Component.ScreenTransform' || info.type === 'Component.Text') && name === 'rotation') {
+                    state[uid + ':rotation'] = value;
+                    record('property', uid, info.type, name, value);
+                    return true;
+                }
                 if (name === 'control' && info.type === 'Asset.Texture' && value && value.__held) {
                     value.__held.owner = uid;
                     values[name] = value;
@@ -717,6 +1652,13 @@ const char prelude[] = R"JS(
                     info.materials = [value.__uid].concat((info.materials || []).slice(1));
                     values[name] = value;
                     writes.push({ kind: 'property', target: uid, type: info.type, name: 'materials', value: info.materials.slice(), material: '' });
+                    return true;
+                }
+                // The layers an object is on and those a camera draws: kept as the scene keeps them, a mask.
+                if ((name === 'renderLayer' && (info.type === 'Component.Camera' || info.type === 'Component.LightSource')) ||
+                    (name === 'layer' && info.kind === 'object')) {
+                    info.layers = layerNumber(value);
+                    record('property', uid, info.type, name, info.layers);
                     return true;
                 }
                 if (name === 'renderLayer') value = layerNumber(value);
@@ -732,6 +1674,9 @@ const char prelude[] = R"JS(
 
     function makeScript(entry, run, events) {
         var script = { api: apis[entry.component] || (apis[entry.component] = {}) };
+        if (!script.api.addCallback) script.api.addCallback = function () {};
+        if (!script.api.removeCallback) script.api.removeCallback = function () {};
+        if (!script.api.setSliderValue) script.api.setSliderValue = function () {};
         scriptObjects[entry.component] = script;
         Object.keys(entry.inputs).forEach(function (name) {
             var input = entry.inputs[name];
@@ -741,20 +1686,38 @@ const char prelude[] = R"JS(
                 });
             else if (input.elements)
                 script[name] = input.elements.map(fromPlain);
-            else
-                script[name] = fromPlain(input.value);
+            else {
+                var value = fromPlain(input.value);
+                // An input that names a script component the scene no longer has (a prefab
+                // component, for one) still gets an object with an `api`, so the template's
+                // guards run and report the missing tracker instead of ending the script.
+                if (!value && input.type === 'Component.ScriptComponent' && input.value && input.value.ref) {
+                    var made = 'created:' + (++created);
+                    D.things[made] = { kind: 'component', type: 'Component.ScriptComponent', name: '', object: null, enabled: false, materials: [] };
+                    value = thing(made);
+                }
+                script[name] = value;
+            }
         });
         script.getSceneObject = function () { return thing(entry.object); };
         script.getTransform = function () { return transformOf(entry.object); };
         script.createEvent = function (type) { return makeEvent(type, run); };
+        // An event taken back is never fired again.
+        script.removeEvent = function (event) {
+            var at = events.indexOf(event);
+            if (at >= 0) events.splice(at, 1);
+            if (event) { event.enabled = false; event.callback = null; }
+        };
         return script;
     }
     function makeEvent(type, run) {
         var event = {
             type: type, run: run, enabled: true, callback: null,
             bind: function (callback) { this.callback = callback; },
+            addCallback: function (callback) { this.callback = callback; },
             // DelayedCallbackEvent: call back once, `seconds` from now.
             reset: function (seconds) { this.fireAt = G.getTime() + (+seconds || 0); },
+            getDeltaTime: function () { return delta; },
             getTypeName: function () { return type; }
         };
         events.push(event);
@@ -766,21 +1729,122 @@ const char prelude[] = R"JS(
     // A desktop is at the top of each scale (the scales run to 5, and a higher figure is faster).
     G.deviceInfoSystem = { performanceIndexes: { ml: 6, cpu: 6, gpu: 6 }, screenScale: 1,
                            isDesktop: function () { return true; }, isMobile: function () { return false; }, isSpectacles: function () { return false; },
+                           // 3 is the class these scripts treat as "not a phone" together with an empty model.
+                           getDeviceClass: function () { return 3; },
                            // The original client on Windows answers "win" (it prints so for Lens 62273670876). What it gives as
                            // the device's model is not known; scripts look in it for phone names.
-                           getTargetOS: function () { return 'win'; }, getDeviceModel: function () { return ''; } };
+                           getTargetOS: function () { return 'win'; }, getOS: function () { return 'win'; }, getDeviceModel: function () { return ''; },
+                           isEditor: function () { return false; } };
     // Settings a phone app gets from its service. There is none here, and the original client answers
     // with the default the script passes (Lens 62273670876 prints the outcome), after the script has returned.
     G.ConfigurationReader = { getBooleanAsync: function (name, fallback, callback) { later(function () { callback(fallback); }); } };
+    // Deep links are not followed here; a subscription is accepted and never fires.
+    G.uriSystem = { subscribe: function () { return 0; }, unsubscribe: function () {}, openUrl: function () {},
+                    isAppInstalled: function () { return false; } };
+    G.UriRequestType = { Open: 0, OpenWithBrowser: 1, OpenWithApplication: 2 };
+    // The names a script compares `deviceInfoSystem.getOS()` against. The desktop says "win".
+    G.OS = { iOS: 'ios', Android: 'android', Windows: 'win', MacOS: 'mac', Linux: 'linux' };
+    // Settings a Lens keeps between runs. Nothing is written to disk here; the values
+    // live for this process, which is enough for a script that counts taps.
+    (function () {
+        var saved = {};
+        G.persistentStorageSystem = { store: {
+            getInt: function (k, fallback) { return saved[k] !== undefined ? saved[k] : (+fallback || 0); },
+            putInt: function (k, v) { saved[k] = +v || 0; },
+            getFloat: function (k, fallback) { return saved[k] !== undefined ? saved[k] : (+fallback || 0); },
+            putFloat: function (k, v) { saved[k] = +v || 0; },
+            getString: function (k, fallback) { return saved[k] !== undefined ? saved[k] : (fallback || ''); },
+            putString: function (k, v) { saved[k] = String(v); },
+            getBool: function (k, fallback) { return saved[k] !== undefined ? !!saved[k] : !!fallback; },
+            putBool: function (k, v) { saved[k] = !!v; },
+            remove: function (k) { delete saved[k]; },
+            has: function (k) { return saved[k] !== undefined; }
+        } };
+    })();
+    G.MeshClassificationFormat = { PerVertex: 0, PerVertexFast: 1 };
+    G.CullMode = { Back: 0, Front: 1, None: 2 };
+    // Older bundles import helpers with require(). There is no module system here,
+    // so a module is a callable stub: `new Module()` works, and any method on the
+    // instance is a no-op. This keeps the template's own flow from ending.
+    function stubModule() {
+        var constructor = function () {};
+        return new Proxy(constructor, {
+            get: function (target, name) {
+                if (name === '__esModule') return true;
+                if (name === 'default') return constructor;
+                if (typeof name !== 'string') return target[name];
+                return function () {};
+            },
+            apply: function () { return {}; },
+            construct: function () {
+                return new Proxy({}, {
+                    get: function (target, name) {
+                        if (typeof name !== 'string') return undefined;
+                        return function () {};
+                    }
+                });
+            }
+        });
+    }
+    G.require = function () { return stubModule(); };
+    // A model input or output described by name, shape and mode. Nothing is inferred here;
+    // the description is kept and `build` hands back a placeholder with the name.
+    function mlBuilder(isInput) {
+        var held = { name: '', shape: new vec3(1, 1, 1), mode: 0, texture: null };
+        return {
+            setName: function (name) { held.name = String(name); return this; },
+            setShape: function (shape) { held.shape = shape; return this; },
+            setInputTexture: function (texture) { held.texture = texture; return this; },
+            setMode: function (mode) { held.mode = mode; return this; },
+            setOutputMode: function (mode) { held.mode = mode; return this; },
+            setInputMode: function (mode) { held.mode = mode; return this; },
+            build: function () {
+                // A placeholder carries a value: a template sets a condition on one
+                // (`inputPlaceholder1.data.set(...)`) before the component builds.
+                return { name: held.name, shape: held.shape, mode: held.mode, texture: held.texture, isInput: !!isInput,
+                         data: { set: function () {}, get: function () { return 0; } } };
+            }
+        };
+    }
+    G.MachineLearning = { createModel: function () { return { load: function () {}, run: function () { return null; } }; },
+                          InferenceMode: { CPU: 0, GPU: 1 }, ModelType: { NeuralNetwork: 0 },
+                          FrameTiming: { Update: 0, OnRender: 1, OnDemand: 2 },
+                          // The named values a model's inputs and outputs are described with.
+                          InputMode: { Texture: 0, Float: 1, Int: 2, Bool: 3 },
+                          OutputMode: { Texture: 0, Float: 1, Int: 2, Bool: 3, Classification: 4 },
+                          // Descriptions of a model's inputs and outputs. Nothing is inferred here,
+                          // so a builder keeps its names and settings and hands back a placeholder.
+                          createInputBuilder: function () { return mlBuilder(true); },
+                          createOutputBuilder: function () { return mlBuilder(false); } };
+    G.GPU = { getGPUClass: function () { return 3; }, isSupported: function () { return true; } };
+    // Helpers the template's MathLib expects from the host.
+    G.toEuler = function (q) { return q && q.toEuler ? q.toEuler() : new vec3(); };
+    G.toQuat = function (e) { return quat.fromEulerVec(e); };
+    G.fromEuler = function (x, y, z) { return quat.fromEulerAngles(x, y, z); };
+    G.fromEulerVec = function (v) { return quat.fromEulerVec(v); };
+    quat.quatFromEuler = quat.fromEulerAngles;
     // A rectangle by its edges, as screen transforms and crop textures take it.
     function Rect(left, right, bottom, top) { this.left = +left || 0; this.right = +right || 0; this.bottom = +bottom || 0; this.top = +top || 0; }
     Rect.prototype.getCenter = function () { return new vec2((this.left + this.right) / 2, (this.bottom + this.top) / 2); };
     Rect.prototype.getSize = function () { return new vec2(this.right - this.left, this.top - this.bottom); };
+    Rect.prototype.setCenter = function (point) {
+        var centre = this.getCenter(), width = this.right - this.left, height = this.top - this.bottom;
+        this.left = point.x - width / 2; this.right = point.x + width / 2;
+        this.bottom = point.y - height / 2; this.top = point.y + height / 2;
+    };
+    Rect.prototype.setSize = function (size) {
+        var centre = this.getCenter();
+        this.left = centre.x - size.x / 2; this.right = centre.x + size.x / 2;
+        this.bottom = centre.y - size.y / 2; this.top = centre.y + size.y / 2;
+    };
     G.Rect = { create: function (left, right, bottom, top) { return new Rect(left, right, bottom, top); } };
     // Touch blocking decides whether the host app or the Lens gets a touch on a phone. Here the Lens always gets taps.
     G.touchSystem = { touchBlocking: false, enableTouchBlockingException: function () {}, composeTouchBlockingExceptionMask: function () { return 0; },
                       touchBlockingExceptionMask: 0 };
     G.Camera = { Type: { Perspective: 0, Orthographic: 1 },
+                 // Names scripts give a made camera's settings. The renderer follows neither setting, so only the
+                 // names matter here; the numbers are in the order the scripting reference lists them.
+                 DeviceProperty: { None: 0, Aspect: 1, Fov: 2, All: 3 }, DepthBufferMode: { Regular: 0, Logarithmic: 1 },
                  // Two colour attachments: the picture and one more (a wig's strand directions, for its smoothing).
                  getSupportedColorRenderTargetCount: function () { return 2; },
                  createColorRenderTarget: function () {
@@ -820,8 +1884,8 @@ const char prelude[] = R"JS(
             return thing(made);
         }
     };
-    G.LayerSet = { fromNumber: function (n) { return { __layers: Math.pow(2, +n || 0) }; },
-                   makeUnique: function () { return { __layers: Math.pow(2, 30) }; } };
+    G.LayerSet = { fromNumber: function (n) { return layerSet(Math.pow(2, +n || 0)); },
+                   makeUnique: function () { return layerSet(Math.pow(2, 30)); } };
     // The scene as scripts see it. Objects cannot be made at run time: the renderer has no place for them yet.
     G.scene = new Proxy({}, {
         get: function (target, name) {
@@ -841,6 +1905,12 @@ const char prelude[] = R"JS(
                 });
                 return provider;
             };
+            if (name === 'createRenderTargetTexture') return function (width, height) {
+                var made = 'created:' + (++created);
+                D.things[made] = { kind: 'asset', type: 'Asset.Texture', name: '', width: +width || 1280, height: +height || 720 };
+                record('create', made, 'Asset.Texture', '', null);
+                return thing(made);
+            };
             if (name === 'createSceneObject') return function (objectName) {
                 var made = 'created:' + (++created);
                 D.things[made] = { kind: 'object', type: 'SceneObject', name: String(objectName || ''), enabled: true, components: [], children: [],
@@ -854,10 +1924,134 @@ const char prelude[] = R"JS(
         }
     });
     G.isNull = function (value) { return value === null || value === undefined; };
+    // A mesh a script builds itself, as templates do for a trail ribbon: the attributes it
+    // declares, interleaved vertices and indices. The renderer has no path for a script-made
+    // mesh yet, so the calls are answered and the mesh lives only for the script.
+    G.MeshTopology = { Triangles: 0, TriangleStrip: 1, Lines: 2, LineStrip: 3, Points: 4 };
+    G.MeshIndexType = { UInt16: 0, UInt32: 1 };
+    function MeshBuilder(attributes) {
+        this.attributes = (attributes || []).map(function (a) {
+            return { name: String(a.name), components: +a.components || 0, normalized: !!a.normalized };
+        });
+        this.topology = G.MeshTopology.Triangles;
+        this.indexType = G.MeshIndexType.UInt16;
+        this.vertices = [];
+        this.indices = [];
+    }
+    MeshBuilder.prototype.stride = function () {
+        return this.attributes.reduce(function (n, a) { return n + a.components; }, 0);
+    };
+    MeshBuilder.prototype.appendVerticesInterleaved = function (values) {
+        for (var i = 0; i < values.length; ++i) this.vertices.push(+values[i] || 0);
+    };
+    MeshBuilder.prototype.appendIndices = function (values) {
+        for (var i = 0; i < values.length; ++i) this.indices.push(+values[i] || 0);
+    };
+    MeshBuilder.prototype.eraseVertices = function (from, count) {
+        var stride = this.stride() || 1;
+        this.vertices.splice((+from || 0) * stride, count === undefined ? this.vertices.length : (+count || 0) * stride);
+    };
+    MeshBuilder.prototype.eraseIndices = function (from, count) {
+        this.indices.splice(+from || 0, count === undefined ? this.indices.length : +count || 0);
+    };
+    MeshBuilder.prototype.getVerticesCount = function () {
+        var stride = this.stride();
+        return stride > 0 ? Math.floor(this.vertices.length / stride) : 0;
+    };
+    MeshBuilder.prototype.getIndicesCount = function () { return this.indices.length; };
+    MeshBuilder.prototype.isValid = function () { return this.attributes.length > 0 && this.stride() > 0; };
+    // Pixels a script writes are sent as base64.
+    var BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    function base64OfBytes(bytes) {
+        var out = '', i = 0;
+        for (; i + 2 < bytes.length; i += 3) {
+            var n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+            out += BASE64[(n >> 18) & 63] + BASE64[(n >> 12) & 63] + BASE64[(n >> 6) & 63] + BASE64[n & 63];
+        }
+        var left = bytes.length - i;
+        if (left === 1) {
+            var a = bytes[i] << 16;
+            out += BASE64[(a >> 18) & 63] + BASE64[(a >> 12) & 63] + '==';
+        } else if (left === 2) {
+            var b = (bytes[i] << 16) | (bytes[i + 1] << 8);
+            out += BASE64[(b >> 18) & 63] + BASE64[(b >> 12) & 63] + BASE64[(b >> 6) & 63] + '=';
+        }
+        return out;
+    }
+    // A trail rebuilt every frame can grow without bound if a script never erases it; a record
+    // that big is refused rather than sent (the renderer keeps the last one it accepted).
+    var MAX_MESH_VALUES = 200000;
+    MeshBuilder.prototype.emit = function () {
+        if (!this.meshUid) return;
+        if (this.vertices.length > MAX_MESH_VALUES || this.indices.length > MAX_MESH_VALUES) return;
+        record('mesh', this.meshUid, 'Asset.RenderMesh', '', JSON.stringify({
+            attributes: this.attributes, topology: this.topology, indexType: this.indexType,
+            vertices: this.vertices, indices: this.indices
+        }));
+    };
+    // The mesh the builder hands out is a scene asset with a UID, so a visual that is
+    // given it records a reference the renderer can follow; the same object every call.
+    MeshBuilder.prototype.getMesh = function () {
+        if (!this.meshUid) {
+            this.meshUid = 'created:' + (++created);
+            D.things[this.meshUid] = { kind: 'asset', type: 'Asset.RenderMesh', name: '',
+                                       vertexCount: this.getVerticesCount(), indexCount: this.getIndicesCount() };
+            this.mesh = thing(this.meshUid);
+            this.emit();
+        }
+        return this.mesh;
+    };
+    MeshBuilder.prototype.updateMesh = function () {
+        if (!this.meshUid) { this.getMesh(); return; }
+        var held = D.things[this.meshUid];
+        held.vertexCount = this.getVerticesCount();
+        held.indexCount = this.getIndicesCount();
+        this.emit();
+    };
+    G.MeshBuilder = MeshBuilder;
+    // A texture whose pixels a script writes each frame, for instancing data and the like.
+    // Each write is recorded whole for the renderer, which owns the live texture.
+    G.Colorspace = { RGBA: 0, RGB: 1, R: 2, RA: 3 };
+    var PROCEDURAL_CHANNELS = { 0: 4, 1: 3, 2: 1, 3: 2 };
+    var MAX_PIXELS = 2000000;
+    G.ProceduralTextureProvider = {
+        create: function (width, height, colorspace) {
+            var w = Math.max(1, +width || 1), h = Math.max(1, +height || 1);
+            var space = +colorspace || 0, channels = PROCEDURAL_CHANNELS[space] || 4;
+            var made = 'created:' + (++created);
+            D.things[made] = { kind: 'asset', type: 'Asset.Texture', name: '', width: w, height: h,
+                               channels: channels, procedural: true };
+            record('create', made, 'Asset.Texture', '', null);
+            return {
+                __uid: made, name: '', width: w, height: h, colorspace: space, channels: channels,
+                getWidth: function () { return w; },
+                getHeight: function () { return h; },
+                control: {
+                    getWidth: function () { return w; },
+                    getHeight: function () { return h; },
+                    getAspect: function () { return w / h; },
+                    setPixels: function (x, y, pixelWidth, pixelHeight, bytes) {
+                        if (!bytes || bytes.length > MAX_PIXELS) return;
+                        record('proceduralPixels', made, 'Asset.Texture', '', JSON.stringify({
+                            x: +x || 0, y: +y || 0, width: +pixelWidth || 0, height: +pixelHeight || 0,
+                            channels: channels, pixels: base64OfBytes(bytes)
+                        }));
+                    },
+                    setOnFinish: function () {},
+                    resetSize: function (nextWidth, nextHeight) { w = Math.max(1, +nextWidth || w); h = Math.max(1, +nextHeight || h); }
+                }
+            };
+        }
+    };
     // How a picture sits in its rectangle: "Fit" keeps the whole picture inside, "Fill" covers it.
     // 0, 1 and 2 are established by captures of the original; the rest follow the usual order.
     G.StretchMode = { Fit: 0, Fill: 1, Stretch: 2, FitHeight: 3, FitWidth: 4, FillAndCut: 5 };
     G.DeviceTrackingMode = { Rotation: 0, Surface: 1, World: 2 };
+    // The kinds of drag a ManipulateComponent can be given.
+    G.ManipulateType = { Translate: 0, Rotate: 1, Scale: 2 };
+    // A head's attachment point, by the numbers scenes store. 0, 2, 4 and 5 are seen in scenes under
+    // objects named for them; 1 is taken to be the Candide centre, the one name left for the gap.
+    G.AttachmentPointType = { HeadCenter: 0, CandideCenter: 1, TriangleBarycentric: 2, LeftEyeballCenter: 4, RightEyeballCenter: 5 };
 
     var events = [], runs = [], current = null, now = 0, delta = 1 / 30;
     // The clock scripts read (Tween.js times its animations by Date.now) runs with the frames, not
@@ -875,8 +2069,17 @@ const char prelude[] = R"JS(
     FrameDate.parse = RealDate.parse; FrameDate.UTC = RealDate.UTC; FrameDate.prototype = RealDate.prototype;
     G.Date = FrameDate;
     G.print = function (text) { if (current && current.prints.length < 20) current.prints.push(String(text).slice(0, 200)); };
+    // The older scripts' logging functions; nothing is shown, but a call must not fail a script.
+    G.info = G.print;
+    G.log = G.print;
+    G.warn = G.print;
+    G.error = G.print;
+    G.debug = G.print;
     G.getTime = function () { return now; };
     G.getDeltaTime = function () { return delta; };
+    // The runtime's version, which scripts compare against to know what they can use. 77 is
+    // where one template starts using ScreenTransforms; answer above it, as a current client does.
+    G.getCoreVersion = function () { return 100; };
     function attempt(run, action) {
         current = run;
         try { action(); }
@@ -917,22 +2120,33 @@ const char prelude[] = R"JS(
 
     G.__lensStart = function (json) {
         D = JSON.parse(json);
-        writes = []; proxies = {}; passes = {}; state = {}; apis = {}; places = {}; transforms = {}; created = 0; mixers = {}; trackedPlaces = {};
+        writes = []; proxies = {}; passes = {}; state = {}; apis = {}; places = {}; transforms = {}; created = 0; mixers = {}; trackedPlaces = {}; trackedFaces = null;
         events = []; runs = []; now = D.time; scriptObjects = {}; deferred = [];
         clockStart = RealDate.now(); timeStart = now;
-        D.scripts.forEach(function (entry) {
+        // Libraries (Tween) define globals other scripts use from their top level. Run
+        // those components first, as the original loads files before it runs them; scene
+        // order alone puts /TweenManager after Lens 17073757228's peel scripts.
+        function isLibrary(entry) {
+            return (entry.sources || []).some(function (source) { return source.name && source.name.indexOf('Tween/') === 0; });
+        }
+        function runEntry(entry) {
             var run = { component: entry.component, object: entry.objectName, sources: [], error: entry.problem || '', waiting: [], prints: [] };
             runs.push(run);
             var script = makeScript(entry, run, events);
             entry.sources.forEach(function (source) {
                 run.sources.push(source.name);
                 // A script file's top-level `this` is the global object: libraries such as Tween.js put themselves there.
-                var body = function () { new Function('script', source.code).call(G, script); };
+                // Older scripts name the script object `self`; binding it as a parameter keeps it
+                // captured by the callbacks they register.
+                var body = function () { new Function('script', 'self', source.code).call(G, script, script); };
                 // A file the scene binds to an event other than startup runs each time that event fires.
                 if (source.event) makeEvent(source.event, run).bind(body);
                 else if (!run.error) attempt(run, body);
             });
-        });
+        }
+        startEntry = runEntry;
+        D.scripts.forEach(function (entry) { if (isLibrary(entry)) runEntry(entry); });
+        D.scripts.forEach(function (entry) { if (!isLibrary(entry)) runEntry(entry); });
         fire(['OnStartEvent', 'TurnOnEvent']);
         // The original tells a Lens at start that the front camera is on. Lens 54202820875 hides its
         // world objects, a monochrome effect among them, on that event: 13.85 from the original
@@ -970,6 +2184,12 @@ const char prelude[] = R"JS(
         return report();
     };
 
+    // The faces tracking found: [[x0, y0, x1, y1, ...], ...], each from 0 to 1.
+    G.__lensFaces = function (json) {
+        trackedFaces = JSON.parse(json);
+        return report();
+    };
+
     // A face event for one face: callbacks say which face they mean with `faceIndex` (0 when unset).
     G.__lensFace = function (type, index) {
         if (faceEvents.indexOf(type) >= 0)
@@ -993,6 +2213,9 @@ const char prelude[] = R"JS(
 )JS";
 
 const char scriptKey[] = "&ar{&m'6M6$_'lwecHk.fpZ5eVc\"1]&s";
+// The older encrypted scripts (header version 1) use this shorter key; it is
+// the string next to the newer one in the client binary ("some default").
+const char scriptKeyV1[] = "some default@key1k31203";
 
 // Allocator with a cap, so a script cannot exhaust memory.
 struct HeapBudget {
@@ -1112,6 +2335,14 @@ struct Description {
             values.insert(uid, stored);
         }
         QJsonObject inputs;
+        // An int input the scene stores in 32 bits: a number above 2^31-1 is the negative it
+        // stands for (a combobox's -1 is stored as 4294967295, and scripts index with it).
+        const auto intSided = [](const QString &inputType, const QJsonValue &stored) -> QJsonValue {
+            if (!inputType.endsWith("IntValue") || !stored.isDouble())
+                return stored;
+            const double number = stored.toDouble();
+            return number >= 2147483648.0 && number <= 4294967295.0 ? QJsonValue(number - 4294967296.0) : stored;
+        };
         for (const auto &entry : group(component, "scriptObjects")) {
             const auto item = entry.toObject().value("children").toArray();
             const QString type = value(item, "typename"), uid = value(group(item, "scriptObject"), "uid");
@@ -1119,7 +2350,7 @@ struct Description {
             if (!type.startsWith("Value.")) {
                 input.insert("value", QJsonObject{{"ref", uid}});
             } else if (values.contains(uid) && !plainValue(values.value(uid)).isNull()) {
-                input.insert("value", plainValue(values.value(uid)));
+                input.insert("value", intSided(type, plainValue(values.value(uid))));
             } else if (values.contains(uid) && type.endsWith("ArrayValue") && values.value(uid).contains("children")) {
                 // Elements are plain values, or references to scene items by UID.
                 QJsonArray elements;
@@ -1130,11 +2361,13 @@ struct Description {
                     const QString elementUid = value(element.value("children").toArray(), "uid");
                     // A slot the Lens's author left empty.
                     if (elementEntry.toObject().value("children").toArray().isEmpty())
-                        elements.append(QJsonValue::Null);
+                        continue;
                     else if (!plainValue(element).isNull())
                         elements.append(plainValue(element));
-                    else if (!elementUid.isEmpty())
+                    else if (!elementUid.isEmpty() && elementUid != "-1:-1")
                         elements.append(QJsonObject{{"ref", elementUid}});
+                    else if (!elementUid.isEmpty())
+                        continue; // a ref the author cleared: not an element of the array
                     else
                         readable = false;
                 }
@@ -1145,6 +2378,9 @@ struct Description {
                 input.insert("unsupported", true);
             }
             inputs.insert(value(item, "name"), input);
+            if (qEnvironmentVariableIsSet("SNAPCAM_INPUT_REPORT"))
+                fprintf(stderr, "input %s = %s\n", qPrintable(value(item, "name")),
+                        qPrintable(QString::fromUtf8(QJsonDocument(QJsonArray{input.value("value")}).toJson(QJsonDocument::Compact))));
         }
         QJsonArray sources;
         for (const auto &entry : group(component, "includes"))
@@ -1171,6 +2407,15 @@ struct Description {
                                    {"problem", problem}});
     }
 
+    // The layers of an object or camera as a mask: newer scenes store 64 bits as little-endian bytes, older ones a number.
+    static double layers(const QJsonArray &records, const char *olderName)
+    {
+        const auto bytes = QByteArray::fromHex(field(records, "layerV2").value("hex").toString().toLatin1());
+        if (bytes.size() == 8)
+            return double(qFromLittleEndian<quint64>(bytes.constData()));
+        return field(records, olderName).value("value").toDouble(0);
+    }
+
     bool placedAbove = false; // while walking: something above the current object places it
 
     void objects(const QJsonArray &list, const QString &parent, bool enabled, QJsonArray *siblings)
@@ -1193,10 +2438,31 @@ struct Description {
                                       {"object", uid},
                                       {"enabled", componentEnabled},
                                       {"materials", materialSlots}};
+                // A face mask keeps its face with its points ("landmarks"), other face components on themselves.
                 if (field(component, "faceIndex").value("value").isDouble())
                     described.insert("faceIndex", field(component, "faceIndex").value("value").toInt());
+                else if (field(group(component, "landmarks"), "faceIndex").value("value").isDouble())
+                    described.insert("faceIndex", field(group(component, "landmarks"), "faceIndex").value("value").toInt());
                 if (field(component, "renderorder").value("value").isDouble())
                     described.insert("renderOrder", field(component, "renderorder").value("value").toDouble());
+                if (type == "Component.ScreenTransform") {
+                    described.insert("scale", field(component, "scale").value("value").toArray());
+                    described.insert("rotation", field(component, "rotation").value("value").toArray());
+                    const auto anchors = group(component, "anchors");
+                    described.insert("anchors", QJsonObject{
+                        {"left", field(anchors, "left").value("value").toDouble(-1)},
+                        {"right", field(anchors, "right").value("value").toDouble(1)},
+                        {"bottom", field(anchors, "bottom").value("value").toDouble(-1)},
+                        {"top", field(anchors, "top").value("value").toDouble(1)}});
+                    // Offsets are in the orthographic camera's units; the host carries them
+                    // into the parent's -1..1 for its point conversions.
+                    const auto offsets = group(component, "offsets");
+                    described.insert("offsets", QJsonObject{
+                        {"left", field(offsets, "left").value("value").toDouble(0)},
+                        {"right", field(offsets, "right").value("value").toDouble(0)},
+                        {"bottom", field(offsets, "bottom").value("value").toDouble(0)},
+                        {"top", field(offsets, "top").value("value").toDouble(0)}});
+                }
                 if (type == "Component.SpriteVisual") {
                     const auto plane = group(component, "proceduralPlane");
                     if (field(plane, "textureStretchMode").value("value").isDouble())
@@ -1218,7 +2484,10 @@ struct Description {
                     QJsonArray clips;
                     for (const auto &clipEntry : group(component, "clips")) {
                         const auto stored = clipEntry.toObject().value("children").toArray();
-                        clips.append(QJsonObject{{"name", value(stored, "layer")},
+                        // Older mixers do not name their layer; the engine's default is BaseLayer.
+                        const QString layer = value(stored, "layer");
+                        clips.append(QJsonObject{{"name", value(stored, "name")},
+                                                 {"layer", layer.isEmpty() ? QStringLiteral("BaseLayer") : layer},
                                                  {"from", field(stored, "from").value("value").toDouble(0)},
                                                  {"to", field(stored, "to").value("value").toDouble(0)},
                                                  {"speed", field(stored, "speedRatio").value("value").toDouble(1)},
@@ -1236,9 +2505,24 @@ struct Description {
                     described.insert("target", value(group(component, "target"), "uid"));
                     described.insert("offsetRotation", field(component, "offsetRot").value("value").toArray());
                 }
+                if (type == "Component.ManipulateComponent")
+                    for (const char *name : {"minDistance", "maxDistance"})
+                        if (field(component, name).value("value").isDouble())
+                            described.insert(name, field(component, name).value("value").toDouble());
+                const QString meshUid = value(group(component, "mesh"), "uid");
+                if (!meshUid.isEmpty())
+                    described.insert("mesh", meshUid);
+                if (field(component, "stretchMode").value("value").isDouble())
+                    described.insert("stretchMode", field(component, "stretchMode").value("value").toInt());
+                if (type == "Component.SpriteVisual") {
+                    const auto plane = group(component, "proceduralPlane");
+                    if (field(plane, "textureStretchMode").value("value").isDouble())
+                        described.insert("stretchMode", field(plane, "textureStretchMode").value("value").toInt());
+                }
                 if (type == "Component.HairVisual")
                     described.insert("fallbackMode", field(component, "fallbackModeEnabled").value("value").toBool(false));
                 if (type == "Component.Camera") {
+                    described.insert("layers", layers(component, "renderLayer"));
                     described.insert("cameraType", field(component, "cameratype").value("value").toInt(0));
                     described.insert("renderOrder", field(component, field(component, "renderOrder").isEmpty() ? "renderorder" : "renderOrder")
                                                         .value("value").toDouble(0));
@@ -1251,10 +2535,14 @@ struct Description {
                                                        {"color", field(attachment, "mrtClearColor").value("value").toArray()}});
                     }
                     described.insert("attachments", attachments);
+                    if (!attachments.isEmpty())
+                        described.insert("renderTarget", attachments.at(0).toObject().value("target").toString());
                     for (const char *name : {"fov", "size", "near", "far"})
                         if (field(component, name).value("value").isDouble())
                             described.insert(name, field(component, name).value("value").toDouble());
                 }
+                if (type == "Component.LightSource")
+                    described.insert("layers", layers(component, "renderLayer"));
                 things.insert(componentUid, described);
                 components.append(componentUid);
                 if (type == "Component.ScriptComponent" && enabled && own && componentEnabled)
@@ -1296,6 +2584,7 @@ struct Description {
             things.insert(uid, QJsonObject{{"position", numbersOf("position", {0, 0, 0})},
                                            {"rotation", numbersOf("rotation", {0, 0, 0, 1})},
                                            {"scale", numbersOf("scale", {1, 1, 1})},
+                                           {"layers", layers(object, "layer")},
                                            {"tracked", placed},
                                            {"placer", placer},
                                            {"look", look},
@@ -1358,11 +2647,26 @@ template <typename Effect> bool applyTo(QHash<QString, QList<Effect>> &effects, 
 
 QByteArray decodeLensScript(const QByteArray &data)
 {
-    if (data.size() < 4 || std::memcmp(data.constData(), "\x02\x00\x00\x00", 4) != 0)
+    if (data.size() < 4)
         return {};
+    // Two encrypted forms: version 2 with the 32-byte key the newer Lenses use,
+    // version 1 (the 2017-2018 archives) with a 23-byte key. A plain `.js`
+    // member has neither header and is read as it is by the caller.
+    const QByteArray header = data.left(4);
+    const char *key = nullptr;
+    int keyLength = 0;
+    if (header == QByteArray("\x02\x00\x00\x00", 4)) {
+        key = scriptKey;
+        keyLength = 32;
+    } else if (header == QByteArray("\x01\x00\x00\x00", 4)) {
+        key = scriptKeyV1;
+        keyLength = 23;
+    } else {
+        return {};
+    }
     QByteArray plain = data.mid(4);
     for (qsizetype i = 0; i < plain.size(); ++i)
-        plain[i] = char(plain[i] ^ scriptKey[i % 32]);
+        plain[i] = char(plain[i] ^ key[i % keyLength]);
     for (const char byte : plain) {
         const auto code = static_cast<unsigned char>(byte);
         if (code < 32 && code != '\n' && code != '\r' && code != '\t')
@@ -1422,7 +2726,15 @@ bool LensScriptHost::collect(bool ok, QString &error)
         const LensScriptWrite fresh{write.value("kind").toString(), write.value("target").toString(),
                                     write.value("type").toString(), write.value("name").toString(), write.value("value"),
                                     write.value("material").toString(), false};
-        const QString key = fresh.kind + QChar(0x1F) + fresh.target + QChar(0x1F) + fresh.name + QChar(0x1F) + fresh.material;
+        QString key = fresh.kind + QChar(0x1F) + fresh.target + QChar(0x1F) + fresh.name + QChar(0x1F) + fresh.material;
+        // A procedural texture is written rectangle by rectangle; each rectangle keeps its
+        // last value rather than the whole texture keeping only the final write.
+        if (fresh.kind == "proceduralPixels") {
+            const auto rect = QJsonDocument::fromJson(fresh.value.toString().toUtf8()).object();
+            key += QChar(0x1F) + QStringList{QString::number(rect.value("x").toInt()), QString::number(rect.value("y").toInt()),
+                                             QString::number(rect.value("width").toInt()), QString::number(rect.value("height").toInt())}
+                                  .join(',');
+        }
         const auto found = heap->latest.constFind(key);
         if (found != heap->latest.constEnd() && *found < state.writes.size()) {
             state.writes[*found] = fresh;
@@ -1510,12 +2822,35 @@ bool LensScriptHost::start(const QJsonArray &records, const std::function<QByteA
     }
     QJsonArray roots;
     description.objects(group(records, "sceneobjects"), QString(), true, &roots);
+    // The object a prefab asset holds (given as the asset's `prefabObject`: see withPrefabObjects) is described as the
+    // scene's objects are, but is no part of the scene: a script copies it with instantiate, and only then do the
+    // prefab's own scripts run.
+    const qsizetype sceneScripts = description.scripts.size();
+    for (const auto &entry : group(records, "assets")) {
+        const auto asset = entry.toObject().value("children").toArray();
+        const QJsonArray held = group(asset, "prefabObject");
+        if (held.isEmpty())
+            continue;
+        QJsonArray root;
+        description.objects(held, QString(), true, &root);
+        if (root.isEmpty())
+            continue;
+        QJsonObject thing = description.things.value(value(asset, "uid")).toObject();
+        thing.insert("root", root.at(0));
+        description.things.insert(value(asset, "uid"), thing);
+    }
+    QJsonArray prefabScripts;
+    while (description.scripts.size() > sceneScripts) {
+        prefabScripts.prepend(description.scripts.last());
+        description.scripts.removeLast();
+    }
     if (description.scripts.isEmpty())
         return true;
     const QByteArray input = QJsonDocument(QJsonObject{{"things", description.things},
                                                        {"materials", description.materials},
                                                        {"scripts", description.scripts},
                                                        {"roots", roots},
+                                                       {"prefabScripts", prefabScripts},
                                                        {"time", time},
                                                        // SNAPCAM_CAMERA_EVENT=back or none overrides the event, for comparing.
                                                        {"cameraEvent", qEnvironmentVariable("SNAPCAM_CAMERA_EVENT") == "back" ? "CameraBackEvent" : qEnvironmentVariable("SNAPCAM_CAMERA_EVENT") == "none" ? "" : "CameraFrontEvent"}})
@@ -1566,6 +2901,25 @@ bool LensScriptHost::setTracked(const QHash<QString, std::pair<QVector3D, QQuate
     }
     const QByteArray text = QJsonDocument(json).toJson(QJsonDocument::Compact);
     duk_get_global_string(heap->context, "__lensTracked");
+    duk_push_lstring(heap->context, text.constData(), duk_size_t(text.size()));
+    return collect(duk_pcall(heap->context, 1) == 0, error);
+}
+
+bool LensScriptHost::setFaces(const QList<QList<QPointF>> &faces, QString &error)
+{
+    if (!heap->context)
+        return true;
+    QJsonArray json;
+    for (const QList<QPointF> &face : faces) {
+        QJsonArray points;
+        for (const QPointF &point : face) {
+            points.append(point.x());
+            points.append(point.y());
+        }
+        json.append(points);
+    }
+    const QByteArray text = QJsonDocument(json).toJson(QJsonDocument::Compact);
+    duk_get_global_string(heap->context, "__lensFaces");
     duk_push_lstring(heap->context, text.constData(), duk_size_t(text.size()));
     return collect(duk_pcall(heap->context, 1) == 0, error);
 }
@@ -1705,9 +3059,43 @@ LensSceneWrites scriptSceneWrites(LensScriptResult &result)
             continue;
         }
         // Things a script made, and fields it set that the scene stores: both go into the scene before it is read.
+        // A mesh a script built: the renderer makes it from the latest record, and a visual given it names it as its mesh.
+        if (write.kind == "mesh") {
+            const QJsonObject built = QJsonDocument::fromJson(write.value.toString().toUtf8()).object();
+            if (!built.isEmpty()) {
+                writes.scriptMeshes.insert(write.target, built);
+                write.applied = true;
+            }
+            continue;
+        }
+        if (write.kind == "property" && write.name == "mesh" && (write.type == "Component.RenderMeshVisual" || write.type == "Component.MeshVisual") &&
+            write.value.isObject() && write.value.toObject().value("ref").isString()) {
+            writes.fields[write.target].insert("mesh", QJsonObject{{"children", QJsonArray{QJsonObject{{"name", "uid"}, {"value", write.value.toObject().value("ref")}}}}});
+            write.applied = true;
+            continue;
+        }
+        if (write.kind == "graft") {
+            const QJsonObject how = QJsonDocument::fromJson(write.value.toString().toUtf8()).object();
+            LensSceneWrites::Graft graft{write.target, write.name, how.value("owner").toString(), {}};
+            const QJsonObject uids = how.value("uids").toObject();
+            for (auto it = uids.constBegin(); it != uids.constEnd(); ++it)
+                graft.uids.insert(it.key(), it.value().toString());
+            writes.grafts.append(graft);
+            write.applied = true;
+            continue;
+        }
         if (write.kind == "create") {
             writes.made.append({write.target, write.type, write.value.toObject().value("ref").toString(), write.name});
             write.applied = true;
+            continue;
+        }
+        // Pixels a script wrote into a procedural texture, kept in the order they were written.
+        if (write.kind == "proceduralPixels" && write.type == "Asset.Texture") {
+            const auto pixels = QJsonDocument::fromJson(write.value.toString().toUtf8()).object();
+            if (!pixels.isEmpty()) {
+                writes.proceduralPixels[write.target].append(pixels);
+                write.applied = true;
+            }
             continue;
         }
         const auto uidNode = [](const QString &name, const QString &uid) {
@@ -1733,6 +3121,13 @@ LensSceneWrites scriptSceneWrites(LensScriptResult &result)
             write.applied = true;
             continue;
         }
+        // A head's face and attachment point, which the scene stores under the scripting names.
+        if (write.kind == "property" && write.type == "Component.Head" && (write.name == "faceIndex" || write.name == "attachmentPointType") &&
+            write.value.isDouble()) {
+            writes.fields[write.target].insert(write.name, QJsonObject{{"value", write.value}});
+            write.applied = true;
+            continue;
+        }
         // A LookAt's settings, under the scene's names for them.
         if (write.kind == "property" && write.type == "Component.LookAtComponent" && write.value.isDouble()) {
             static const QHash<QString, QString> stored{{"aimVectors", "aimvector"}, {"worldUpVector", "worldup"}, {"lookAtMode", "lookAtMode"}};
@@ -1741,6 +3136,22 @@ LensSceneWrites scriptSceneWrites(LensScriptResult &result)
                 write.applied = true;
                 continue;
             }
+        }
+        // A ScreenTransform a script moved or resized: its anchors and scale are scene fields,
+        // and every Image below it is placed again from them on the next resolve.
+        if (write.kind == "property" && write.type == "Component.ScreenTransform" && write.name == "anchors" && write.value.isObject()) {
+            const auto a = write.value.toObject();
+            QJsonArray fields;
+            for (const char *side : {"left", "right", "bottom", "top"})
+                fields.append(QJsonObject{{"name", side}, {"value", a.value(side).toDouble(side[0] == 'l' || side[0] == 'b' ? -1 : 1)}});
+            writes.fields[write.target].insert("anchors", QJsonObject{{"children", fields}});
+            write.applied = true;
+            continue;
+        }
+        if (write.kind == "property" && write.type == "Component.ScreenTransform" && write.name == "scale" && write.value.isArray()) {
+            writes.fields[write.target].insert("scale", QJsonObject{{"value", write.value}});
+            write.applied = true;
+            continue;
         }
         // A visual's place in its camera's drawing order, stored in the scene as "renderorder".
         if (write.kind == "property" && write.name == "renderOrder" && write.value.isDouble() && write.type.startsWith("Component.") &&
