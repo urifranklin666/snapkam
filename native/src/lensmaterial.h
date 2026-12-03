@@ -243,6 +243,9 @@ struct LensDrawList {
     // (Provider.FaceCropTextureProvider): see baldhead.h.
     QByteArray hairModelFile;
     double faceCropScale = 1.25, faceCropMouthWeight = 0.1;
+    // The hair template's "ML Bald" material: where its layer fades out toward the bottom of the
+    // screen (`edgecrop`, `edgeBlur`). These are the template's values, for a scene that stores none.
+    double baldEdgeCrop = 0.9, baldEdgeBlur = 0.2;
     // Set when the model is run by the "Bald Character" component (a script, not the hair
     // template's layer): what the script feeds the model's second input, by its `mode`.
     bool hairModelByComponent = false;
@@ -250,6 +253,14 @@ struct LensDrawList {
     // The kinds of segmentation mask the archive's textures name ("background", "body" ...),
     // whether a camera or a material uses them.
     QStringList segmentationKinds;
+    // "Face Texture" assets (Provider.FaceTextureProvider): the camera picture cut to a face. The
+    // renderer makes each one every frame and hands it over under `key`, as it does a mask.
+    struct FaceTexture {
+        QString key;
+        int faceIndex = 0, region = 0;
+        double scaleX = 1, scaleY = 1, offsetX = 0, offsetY = 0;
+    };
+    QList<FaceTexture> faceTextures;
     // By RenderMeshVisual component UID, one entry per material slot.
     QHash<QString, QList<LensMeshEffect>> meshEffects;
     LensLights lights;

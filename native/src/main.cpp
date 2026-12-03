@@ -1217,14 +1217,14 @@ int main(int argc, char **argv)
     }
     if (argc == 3 && QByteArrayView(argv[1]) == "--dump-scene") {
         QFile file(QString::fromLocal8Bit(argv[2]));
-        if (!file.open(QIODevice::ReadOnly) || file.size() > 2 * 1024 * 1024) {
-            fprintf(stderr, "Expected a scene.scn file up to 2 MiB.\n");
+        if (!file.open(QIODevice::ReadOnly) || file.size() > 16 * 1024 * 1024) {
+            fprintf(stderr, "Expected a scene.scn file up to 16 MiB.\n");
             return 2;
         }
         QString error;
-        const auto data = file.read(2 * 1024 * 1024 + 1);
-        if (data.size() > 2 * 1024 * 1024) {
-            fprintf(stderr, "Scene exceeds 2 MiB.\n");
+        const auto data = file.read(16 * 1024 * 1024 + 1);
+        if (data.size() > 16 * 1024 * 1024) {
+            fprintf(stderr, "Scene exceeds 16 MiB.\n");
             return 2;
         }
         const auto root = decodeSceneRecords(data, error);

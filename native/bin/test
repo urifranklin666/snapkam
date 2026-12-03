@@ -48,6 +48,8 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
         $(pkg-config --cflags --libs Qt6Gui) -o build/hairhide-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/dnnmodel_test.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -o build/dnnmodel-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/facetexture_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/facetexture-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lookat_test.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -o build/lookat-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/densefacemesh_test.cpp \
@@ -81,6 +83,7 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
 "$native_dir/build/lenshair-test"
 "$native_dir/build/hairhide-test"
 "$native_dir/build/dnnmodel-test"
+"$native_dir/build/facetexture-test"
 "$native_dir/build/lookat-test"
 "$native_dir/build/densefacemesh-test"
 "$native_dir/build/effectstage-test"

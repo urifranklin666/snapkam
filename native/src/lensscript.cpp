@@ -1007,7 +1007,18 @@ const char prelude[] = R"JS(
                 m.outlineSettings = function () { return textSettings('outlineSettings'); };
                 m.dropshadowSettings = function () { return textSettings('dropshadowSettings'); };
                 m.backgroundSettings = function () { return textSettings('backgroundSettings'); };
-                m.textFill = function () { return state[uid + ':textFill'] || new vec4(1, 1, 1, 1); };
+                // A text's fill is a colour that a template also reaches through `.color`
+                // (the countdown's setAlpha does `script.count.textFill.color.w = ...`).
+                // The colour itself answers, with `color` pointing back at it.
+                m.textFill = function () {
+                    var fill = state[uid + ':textFill'];
+                    if (!fill) {
+                        fill = new vec4(1, 1, 1, 1);
+                        fill.color = fill;
+                        state[uid + ':textFill'] = fill;
+                    }
+                    return fill;
+                };
                 m.rotation = function () { return state[uid + ':rotation'] !== undefined ? state[uid + ':rotation'] : quat.quatIdentity(); };
                 m.textOutlineAlpha = function () { return state[uid + ':outlineAlpha'] !== undefined ? state[uid + ':outlineAlpha'] : 1; };
             }
@@ -1444,6 +1455,15 @@ const char prelude[] = R"JS(
                     record('create', made, 'SceneObject', D.things[made].name, thing(uid));
                     // For the renderer, which copies the stored subtree under the same UIDs (see LensSceneWrites::Graft).
                     record('graft', made, 'SceneObject', uidOf, JSON.stringify({ owner: uid, uids: uids }));
+                    // A copy's scripts run as the scene's do, on the copy's own components, so
+                    // what they put on `script.api` is there when the caller reads it straight
+                    // after (the playset's buttons copy their prototype and call its api).
+                    if (startEntry) {
+                        D.scripts.forEach(function (entry) {
+                            if (Object.prototype.hasOwnProperty.call(uids, entry.component))
+                                startEntry(withCopiedUids(entry, uids));
+                        });
+                    }
                     return thing(made);
                 };
             };
@@ -1576,6 +1596,10 @@ const char prelude[] = R"JS(
                         if (name === 'isPlaying' || name === 'isPaused') return function () { return false; };
                         if (name === 'getMaskPercentage') return function () { return 0; };
                         if (name === 'setMaskPercentageEnabled' || name === 'setMaskPercentage') return function () {};
+                        // A picture the host app fills from a picked file. Nothing is picked here;
+                        // the callback is kept and never fires, so the Lens shows its default.
+                        if (name === 'setFilePickedCallback')
+                            return function (callback) { state[uid + ':filePicked'] = callback; };
                         if (name === 'copyFrame') return function () { return thing(uid); };
                         if (name === 'getAspect') return function () { return width() / height(); };
                         if (name === 'getFrameCount' || name === 'getCurrentFrame' || name === 'getFramesCount' ||
@@ -1738,6 +1762,9 @@ const char prelude[] = R"JS(
     // Settings a phone app gets from its service. There is none here, and the original client answers
     // with the default the script passes (Lens 62273670876 prints the outcome), after the script has returned.
     G.ConfigurationReader = { getBooleanAsync: function (name, fallback, callback) { later(function () { callback(fallback); }); } };
+    // The phone's language, which scripts use to pick a localised template. The desktop
+    // answers English; nothing here reads the machine's own locale.
+    G.localizationSystem = { getLanguage: function () { return 'en'; } };
     // Deep links are not followed here; a subscription is accepted and never fires.
     G.uriSystem = { subscribe: function () { return 0; }, unsubscribe: function () {}, openUrl: function () {},
                     isAppInstalled: function () { return false; } };

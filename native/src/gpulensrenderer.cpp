@@ -2,6 +2,7 @@
 #include "facepointmask.h"
 #include "hairhide.h"
 #include "baldhead.h"
+#include "facetexture.h"
 #include "gpulensrenderer.h"
 #include "prefabrecords.h"
 #include "faceinset.h"
@@ -564,6 +565,8 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
         baldhead::Settings settings;
         settings.textureScale = draws.faceCropScale;
         settings.mouthWeight = draws.faceCropMouthWeight;
+        settings.edgecrop = draws.baldEdgeCrop;
+        settings.edgeBlur = draws.baldEdgeBlur;
         settings.fades = !draws.hairModelByComponent;
         settings.condition = draws.hairModelCondition;
         const QStringList placed = qEnvironmentVariable("SNAPCAM_BALD_SQUARE").split(',', Qt::SkipEmptyParts);
@@ -646,6 +649,22 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
         }
         if (!mask.isNull())
             runner.segmentationMasks.insert(kind, mask.convertToFormat(QImage::Format_Grayscale8));
+    }
+    // Face textures: the camera picture cut to each named face. Without that face none is made,
+    // and what would show it is left out.
+    for (const LensDrawList::FaceTexture &wanted : std::as_const(draws.faceTextures)) {
+        if (wanted.faceIndex < 0 || wanted.faceIndex >= heads.size())
+            continue;
+        facetexture::Settings settings;
+        settings.faceIndex = wanted.faceIndex, settings.region = wanted.region;
+        settings.scaleX = wanted.scaleX, settings.scaleY = wanted.scaleY, settings.offsetX = wanted.offsetX, settings.offsetY = wanted.offsetY;
+        // SNAPCAM_FACE_TEXTURE="side,above,below" sets the margins, for fitting them.
+        const QStringList margins = qEnvironmentVariable("SNAPCAM_FACE_TEXTURE").split(',', Qt::SkipEmptyParts);
+        if (margins.size() == 3)
+            settings.side = margins[0].toDouble(), settings.above = margins[1].toDouble(), settings.below = margins[2].toDouble();
+        const QImage cut = facetexture::cut(frame, heads[wanted.faceIndex], settings);
+        if (!cut.isNull())
+            runner.segmentationMasks.insert(wanted.key, cut);
     }
     const LensRenderPlan &plan = draws.plan;
     // SNAPCAM_FULL_TARGETS=1 draws every render target at the frame's size, as before, for comparing.

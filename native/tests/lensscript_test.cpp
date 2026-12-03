@@ -68,7 +68,7 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
         scriptAsset("s:camera", "Files/camera.js"), scriptAsset("s:st", "Files/st.js"),
         scriptAsset("s:old", "Files/old.js"), scriptAsset("s:oldmixer", "Files/oldmixer.js"),
         scriptAsset("s:older", "Files/older.js"), scriptAsset("s:prefab", "Files/prefab.js"),
-        scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"),
+        scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"), scriptAsset("s:child", "Files/childscript.js"), scriptAsset("s:textfill", "Files/textfill.js"), scriptAsset("s:filepick", "Files/filepick.js"), scriptAsset("s:copy", "Files/copydriver.js"),
         scriptAsset("s:tween", "Tween/Fake"),
         scriptAsset("s:usetween", "Files/usesTween.js"),
     };
@@ -352,6 +352,22 @@ static QByteArray sources(const QString &path)
                "var placeholder = builder.build();\n"
                "placeholder.data.set(2);\n"
                "script.picture.mainPass.seen = new vec2(placeholder.data.get(), placeholder.name === 'cond' ? 1 : 0);\n";
+    if (path == "Files/childscript.js")
+        return "script.api.made = (script.api.made || 0) + 1;\n";
+    if (path == "Files/copydriver.js")
+        return "var copy = script.getSceneObject().copyWholeHierarchy(script.child);\n"
+               "var api = copy.getFirstComponent('Component.ScriptComponent').api;\n"
+               "script.picture.mainPass.seen = new vec2(api.made || 0, copy.getChildrenCount());\n";
+    if (path == "Files/textfill.js")
+        return "var fill = script.text.textFill;\n"
+               "var colour = fill.color;\n"
+               "colour.w = 0.5;\n"
+               "fill.color = colour;\n"
+               "script.picture.mainPass.seen = new vec2(global.localizationSystem.getLanguage() === 'en' ? 1 : 0,\n"
+               "                                              fill.color === fill && fill.w === 0.5 ? 1 : 0);\n";
+    if (path == "Files/filepick.js")
+        return "script.picture.mainPass.baseTex.control.setFilePickedCallback(function () {});\n"
+               "script.picture.mainPass.seen = new vec2(1, 0);\n";
     if (path == "Files/throws.js")
         return "var a = 1;\nundefinedFunction();\n";
     if (path == "Files/wrapped.ls")
@@ -927,6 +943,55 @@ static void proceduralTextures()
           "the material pass points at the made texture");
 }
 
+// A texture provider takes the callback the host app would call when a file is picked.
+static void filePickedCallback()
+{
+    const QJsonObject user = object("o:pick", "PickUser",
+        QJsonArray{scriptComponent("c:pick", "s:filepick", {}, QJsonArray{input("picture", "Component.Image", "c:image")})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 &&
+              host.result().runs[0].error.isEmpty(),
+          "a texture provider takes a file-picked callback");
+    const auto *seen = find(host.result(), "seen");
+    check(seen && seen->value == QJsonArray{1, 0}, "the script goes on after setting it");
+}
+
+// A text's fill is reached through .color as well as as a colour, and the phone's
+// language has a name.
+static void localizedText()
+{
+    const QJsonObject user = object("o:text", "TextUser",
+        {scriptComponent("c:text", "s:textfill", {},
+                         {input("text", "Component.Text", "c:textcomp"), input("picture", "Component.Image", "c:image")}),
+         item({val("uid", "c:textcomp"), val("type", "Component.Text"), val("isenabled", true)})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 &&
+              host.result().runs[0].error.isEmpty(),
+          "a text's fill takes a colour and the language answers");
+    const auto *seen = find(host.result(), "seen");
+    check(seen && seen->value == QJsonArray{1, 1}, "the fill keeps its colour and the language is en");
+}
+
+// A copied subtree's own script components run, so their api is there at once.
+static void copiedScripts()
+{
+    const QJsonObject child = object("o:copyproto", "Proto",
+        {scriptComponent("c:copyproto", "s:child", {}, {})});
+    const QJsonObject driver = object("o:copydriver", "Driver",
+        QJsonArray{scriptComponent("c:copydriver", "s:copy", {},
+                                   QJsonArray{input("child", "SceneObject", "o:copyproto"),
+                                              input("picture", "Component.Image", "c:image")})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({child, driver}), sources, 0, error) && host.result().runs.size() == 3 &&
+              host.result().runs[0].error.isEmpty() && host.result().runs[2].error.isEmpty(),
+          "a copied object's script component runs");
+    const auto *seen = find(host.result(), "seen");
+    check(seen && seen->value == QJsonArray{1, 0}, "the copy's api is filled when the copy is made");
+}
+
 // An ML input placeholder carries a value a template sets before the build.
 static void mlPlaceholders()
 {
@@ -1223,6 +1288,9 @@ int main()
     meshControl();
     scriptMeshes();
     proceduralTextures();
+    filePickedCallback();
+    localizedText();
+    copiedScripts();
     mlPlaceholders();
     libraryOrder();
     faceEvents();

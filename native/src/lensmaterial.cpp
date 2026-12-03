@@ -208,6 +208,12 @@ bool resolveTexture(const QByteArray &zip, const Assets &assets, const QJsonArra
             texture.segmentationFeather = float(field(provider, "featherSharpness").value("value").toDouble(0.5));
         return true;
     }
+    // The camera picture cut to a face: the renderer supplies it too, under a name of its own
+    // (see LensDrawList::faceTextures).
+    if (type == "Provider.FaceTextureProvider") {
+        texture.segmentation = QStringLiteral("face texture ") + uid;
+        return true;
+    }
     if (type == "Provider.AnimatedTextureFileProvider") {
         assets.animated = true;
         if (assets.cache && !assets.cache->animatedProviders.contains(uid))
@@ -886,6 +892,25 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                 for (auto &curve : curves)
                     for (QVector3D &point : curve)
                         point = toObject.map(point) + (oldHairPlace() ? here.toHead.inverted().mapVector(nudge) : nudge + QVector3D(0, hairLift, 0));
+                {
+                    // **Fitted, not understood**, like the lift: every wig also leans back a little against
+                    // its original, so the hairline sits high on the forehead and the ends hang long. Turned
+                    // forward about the head collider's middle by four degrees, the fourteen captured hair
+                    // Lenses that draw sum to 349.6 at the captures' timing (none 351.6, eight 350.9, twelve
+                    // 356.6). The best angle differs by Lens (from none for 57403400876 to twelve or more
+                    // for 56798080880), so something else is behind it: the head's own pitch, or the shape
+                    // the client's hair simulation gives. SNAPCAM_HAIR_PITCH sets another angle, in degrees.
+                    static const float pitch = qEnvironmentVariable("SNAPCAM_HAIR_PITCH", "4").toFloat();
+                    if (pitch != 0 && !oldHairPlace()) {
+                        QMatrix4x4 turn;
+                        turn.translate(settings.headCentre);
+                        turn.rotate(pitch, 1, 0, 0);
+                        turn.translate(-settings.headCentre);
+                        for (auto &curve : curves)
+                            for (QVector3D &point : curve)
+                                point = turn.map(point);
+                    }
+                }
                 // Hair with no stiffness at all is drawn by its author as straight rays and gets
                 // its whole shape from the simulation, which this engine has not. Drawn from the
                 // rays it is a sea urchin (Lens 59477390881), so it is left out. A minimum
@@ -2297,10 +2322,33 @@ bool resolveLensDraws(const QByteArray &zip, LensDrawList &draws, QString &error
             draws.hairModelFile = value(provider, "filename").toUtf8();
             hairModelUid = value(fields, "uid");
         }
+        if (value(fields, "type") == "Asset.Material" && value(fields, "name").contains("ML Bald", Qt::CaseInsensitive)) {
+            for (const auto &pass : group(fields, "passes"))
+                for (const auto &property : group(pass.toObject().value("children").toArray(), "properties")) {
+                    const auto entry = property.toObject().value("children").toArray();
+                    const auto number = field(entry, "value").value("value");
+                    if (!number.isDouble())
+                        continue;
+                    if (value(entry, "name") == "edgecrop")
+                        draws.baldEdgeCrop = number.toDouble();
+                    else if (value(entry, "name") == "edgeBlur")
+                        draws.baldEdgeBlur = number.toDouble();
+                }
+        }
         if (value(provider, "type") == "Provider.FaceCropTextureProvider") {
             // "ahqFCMW" is the name the scene stores for the weight between the eyes and the mouth.
             draws.faceCropScale = field(provider, "textureScale").value("value").toArray().at(0).toDouble(1.25);
             draws.faceCropMouthWeight = field(provider, "ahqFCMW").value("value").toDouble(0.1);
+        }
+        if (value(provider, "type") == "Provider.FaceTextureProvider") {
+            LensDrawList::FaceTexture cut;
+            cut.key = QStringLiteral("face texture ") + value(fields, "uid");
+            cut.faceIndex = field(provider, "faceIndex").value("value").toInt(0);
+            cut.region = field(provider, "faceRegion").value("value").toInt(0);
+            const auto scale = field(provider, "scale").value("value").toArray(), offset = field(provider, "offset").value("value").toArray();
+            cut.scaleX = scale.at(0).toDouble(1), cut.scaleY = scale.at(1).toDouble(1);
+            cut.offsetX = offset.at(0).toDouble(0), cut.offsetY = offset.at(1).toDouble(0);
+            draws.faceTextures.append(cut);
         }
         if (value(provider, "type") == "Provider.SegmentationTextureProvider" && !draws.segmentationKinds.contains(value(provider, "selectedMask")))
             draws.segmentationKinds.append(value(provider, "selectedMask"));
