@@ -9,7 +9,7 @@ HEADERS += src/lenslink.h src/lensmanager.h src/effectstage.h src/platformpaths.
 SOURCES += src/shaderpreprocessor.cpp src/lensshader.cpp
 HEADERS += src/shaderpreprocessor.h src/lensshader.h
 SOURCES += src/gpucontext.cpp src/gpupass.cpp src/lensmaterial.cpp src/lensrenderplan.cpp src/lensscript.cpp src/gpulensrenderer.cpp src/segmenter.cpp src/pipehelper.cpp src/candide.cpp src/candidefit.cpp src/lensmesh.cpp src/lensrig.cpp src/facemeshfit.cpp
-HEADERS += src/gpucontext.h src/gpupass.h src/lensmaterial.h src/lensrenderplan.h src/lensscript.h src/lensanimation.h src/gpulensrenderer.h src/segmenter.h src/facetrack.h src/pipehelper.h src/candide.h src/candidefit.h src/lensmesh.h src/facestretch.h src/lensrig.h src/trackedfacemesh.h src/facemeshfit.h src/faceevents.h src/faceinset.h src/lenshair.h src/hairhide.h src/dnnmodel.h src/baldhead.h src/facetexture.h
+HEADERS += src/gpucontext.h src/gpupass.h src/lensmaterial.h src/lensrenderplan.h src/lensscript.h src/lensanimation.h src/gpulensrenderer.h src/segmenter.h src/facetrack.h src/pipehelper.h src/candide.h src/candidefit.h src/lensmesh.h src/facestretch.h src/ownexpressions.h src/lensrig.h src/trackedfacemesh.h src/facemeshfit.h src/faceevents.h src/faceinset.h src/lenshair.h src/hairhide.h src/dnnmodel.h src/baldhead.h src/facetexture.h
 CONFIG += link_pkgconfig
 PKGCONFIG += libarchive libzstd egl glesv2 duktape
 

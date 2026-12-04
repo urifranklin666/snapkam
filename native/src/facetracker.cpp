@@ -29,11 +29,15 @@ struct FaceTracker::State {
         std::array<QPointF, 7> forehead; // the seven further points, steadied with their neighbours
         int lostFor = 0;       // frames since the model last saw the face; 0 while followed
         int seenAgain = 0;     // good frames in a row while lost
+        std::vector<float> extra; // what the helper said besides the points (FaceTracker::meshExtras)
     };
     std::vector<MeshTrack> meshTracks;
     PipeHelper helper;
     PipeHelper finder; // tools/face_detector.py, when used
     bool meshInUse = false;
+    int meshExtra = 0;              // numbers the helper sends after each answer's points and score
+    int meshModel = 1;              // whose points the helper sends (facetrack.h, meshMap)
+    std::vector<float> lastExtra;   // those of the last answer, iris points already in frame pixels
     std::vector<dlib::rectangle> searchBoxes(const QImage &gray, int searchWidth);
     void takeMesh(MeshTrack &track, const MeshPoints &mesh, bool fresh);
     QList<FacePoints> locateMesh(const QImage &frame, const QImage &gray, int searchWidth, int number);
@@ -150,7 +154,8 @@ FacePoints withForehead(const Landmarks &landmarks)
 void FaceTracker::State::takeMesh(MeshTrack &track, const MeshPoints &mesh, bool fresh)
 {
     track.mesh = mesh;
-    const auto all = facePointsFromMesh(mesh);
+    track.extra = lastExtra;
+    const auto all = facePointsFromMesh(mesh, meshModel);
     Landmarks raw;
     std::copy_n(all.begin(), 68, raw.begin());
     if (fresh) {
@@ -216,12 +221,21 @@ QList<FacePoints> FaceTracker::State::locateMesh(const QImage &frame, const QIma
             }
         }
         QByteArray answer;
-        if (!helper.exchange(request, answer, (468 * 3 + 1) * 4, 250))
+        if (!helper.exchange(request, answer, (468 * 3 + 1 + meshExtra) * 4, 250))
             return false;
         const auto value = [&](int index) { return double(qFromLittleEndian<float>(answer.constData() + index * 4)); };
         for (int i = 0; i < 468; ++i)
             points[i] = rect.toImage({value(i * 3), value(i * 3 + 1)}, side);
         score = value(468 * 3);
+        // Expression scores as they are, then pairs of crop coordinates (the irises).
+        lastExtra.assign(size_t(meshExtra), 0.0f);
+        for (int i = 0; i < meshExtra; ++i)
+            lastExtra[size_t(i)] = float(value(468 * 3 + 1 + i));
+        for (int i = meshExpressionScores; i + 1 < meshExtra; i += 2) {
+            const QPointF at = rect.toImage({lastExtra[size_t(i)], lastExtra[size_t(i + 1)]}, side);
+            lastExtra[size_t(i)] = float(at.x());
+            lastExtra[size_t(i + 1)] = float(at.y());
+        }
         return true;
     };
     const auto failed = [&] {
@@ -427,8 +441,13 @@ QList<FacePoints> FaceTracker::locate(const QImage &frame, int searchWidth)
     const int number = state->frameNumber++;
     // The mesh model takes over once its helper has started, and hands back if it fails.
     if (!state->meshInUse && state->helper.started() && state->helper.ready()) {
-        state->meshInUse = state->helper.header().size() == 2 && state->helper.header().at(0) > 0 &&
-                           state->helper.header().at(0) <= 1024 && state->helper.header().at(1) == 468;
+        // "SIZE 468", or "SIZE 468 EXTRA [MODEL]" from a helper that also reads expressions and irises.
+        const QList<int> &said = state->helper.header();
+        state->meshInUse = (said.size() == 2 || ((said.size() == 3 || said.size() == 4) && said.at(2) >= 0 && said.at(2) <= 512)) &&
+                           said.at(0) > 0 && said.at(0) <= 1024 && said.at(1) == 468 &&
+                           (said.size() < 4 || said.at(3) == 1 || said.at(3) == 2);
+        state->meshExtra = state->meshInUse && said.size() >= 3 ? said.at(2) : 0;
+        state->meshModel = state->meshInUse && said.size() == 4 ? said.at(3) : 1;
         if (state->meshInUse) {
             tracks.clear();
             state->note(QStringLiteral("following faces with the mesh model"));
@@ -619,6 +638,18 @@ QList<QList<QPointF>> FaceTracker::meshPoints() const
         for (const auto &track : state->meshTracks)
             if (track.lostFor == 0)
                 faces.append(QList<QPointF>(track.mesh.begin(), track.mesh.end()));
+#endif
+    return faces;
+}
+
+QList<QList<float>> FaceTracker::meshExtras() const
+{
+    QList<QList<float>> faces;
+#ifdef SNAPCAM_DLIB
+    if (state)
+        for (const auto &track : state->meshTracks)
+            if (track.lostFor == 0)
+                faces.append(QList<float>(track.extra.begin(), track.extra.end()));
 #endif
     return faces;
 }

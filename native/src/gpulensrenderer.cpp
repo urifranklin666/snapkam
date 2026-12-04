@@ -4,10 +4,12 @@
 #include "baldhead.h"
 #include "facetexture.h"
 #include "gpulensrenderer.h"
+#include "platformpaths.h"
 #include "prefabrecords.h"
 #include "faceinset.h"
 
 #include "facestretch.h"
+#include "ownexpressions.h"
 #include "headpose.h"
 #include "trackedfacemesh.h"
 
@@ -115,6 +117,7 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
     faceDetectors.clear();
     faceEventQueue.clear();
     trackedHeads.clear();
+    trackedPoints.clear();
     trackedFaces.reset();
     scriptState = {};
     scriptProblem.clear();
@@ -145,7 +148,27 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
         // The original's face mesh, for Lenses that draw on the tracked face.
         // SNAPCAM_FACE_STANDIN=1 keeps the stand-in built from the tracked points, for comparing the two.
         QString faceMeshError;
-        if (qEnvironmentVariableIntValue("SNAPCAM_FACE_STANDIN") || !loadFaceMesh(options.coreResources, faceMeshModel, faceFitter, faceMeshError)) {
+        // The expression engine (the model, its fitter and the eyeballs) is the original's face
+        // mesh data. The no-Snap bundle carries the shaders but not TrackingData/Mesh_V3, so the
+        // model is looked for in the chosen bundle first and then in the local Snap Camera
+        // bundle, which the live app has on this machine. A shipping no-Snap build needs an
+        // independent basis; locally this is what makes expressions drive the drawn face.
+        QString faceBundle = options.coreResources;
+        if (!QFile::exists(QDir(faceBundle).filePath("TrackingData/Mesh_V3/FaceMeshModel.bin"))) {
+            const QStringList candidates{Paths::installRoot() + "/Snap Camera/CoreResources.bundle",
+                                         Paths::bundledRuntime() + "/app/CoreResources.bundle",
+                                         Paths::userRuntime() + "/app/CoreResources.bundle"};
+            for (const QString &candidate : candidates)
+                if (QFile::exists(QDir(candidate).filePath("TrackingData/Mesh_V3/FaceMeshModel.bin"))) {
+                    faceBundle = candidate;
+                    break;
+                }
+        }
+        const bool faceLoaded = !qEnvironmentVariableIntValue("SNAPCAM_FACE_STANDIN") &&
+                                loadFaceMesh(faceBundle, faceMeshModel, faceFitter, faceMeshError);
+        if (faceLoaded)
+            fprintf(stderr, "face mesh model: %s\n", qPrintable(QDir::cleanPath(faceBundle)));
+        if (!faceLoaded) {
             faceMeshModel = {};
             faceFitter = {};
         }
@@ -165,7 +188,7 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
             }
         }
         eyeballs = {};
-        QFile eyeballFile(QDir(options.coreResources).filePath("TrackingData/Mesh_V3/EyeballsFitter.bin"));
+        QFile eyeballFile(QDir(faceBundle).filePath("TrackingData/Mesh_V3/EyeballsFitter.bin"));
         if (!faceMeshModel.isEmpty() && eyeballFile.open(QIODevice::ReadOnly))
             readEyeballCentres(eyeballFile.readAll(), eyeballs, faceMeshError);
         headFits.clear();
@@ -238,7 +261,9 @@ bool GpuLensRenderer::prepare(double time, QString &error)
             error.clear();
     }
     if (host && !trackedHeads.isEmpty()) {
-        const auto give = [scripts = host, places = trackedHeads](QString &problem) { return scripts->setTracked(places, problem); };
+        const auto give = [scripts = host, places = trackedHeads, points = trackedPoints](QString &problem) {
+            return scripts->setTracked(places, problem, points);
+        };
         if (guarded(give, error))
             scriptState = host->result();
         else if (host)
@@ -412,12 +437,29 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
     if (host && trackFaces) {
         while (faceDetectors.size() < faces.size())
             faceDetectors.append(FaceEventDetector());
+        QList<QHash<QString, double>> expressionWeights;
+        // Our own tracker's reading of the expression (ownexpressions.h): used when the original's
+        // face mesh files are not there, or always with SNAPCAM_OWN_EXPRESSIONS=1, for comparing.
+        static const bool preferOwn = qEnvironmentVariableIntValue("SNAPCAM_OWN_EXPRESSIONS");
+        const QList<QList<float>> read = tracker.meshExtras();
         for (qsizetype i = 0; i < faceDetectors.size(); ++i) {
             FaceMeasures measures;
             if (i < faces.size()) {
                 const QList<QPointF> points(faces[i].begin(), faces[i].begin() + 68);
                 measureLandmarks(points, measures);
-                if (!faceMeshModel.isEmpty()) {
+                const QHash<QString, double> own = read.size() == faces.size() && (preferOwn || faceMeshModel.isEmpty())
+                                                       ? namedOwnExpressions(read[i])
+                                                       : QHash<QString, double>();
+                if (!own.isEmpty()) {
+                    const auto both = [&](const char *left, const char *right) { return (own.value(left) + own.value(right)) / 2; };
+                    measures.jawOpen = own.value("JawOpen");
+                    measures.browsUp = both("BrowsUpLeft", "BrowsUpRight");
+                    measures.browsDown = both("BrowsDownLeft", "BrowsDownRight");
+                    measures.smile = both("MouthSmileLeft", "MouthSmileRight");
+                    measures.pucker = own.value("LipsPucker");
+                    measures.blink = both("EyeBlinkLeft", "EyeBlinkRight");
+                    expressionWeights.append(own);
+                } else if (!faceMeshModel.isEmpty()) {
                     const FaceMeshFit fit = fitFaceMesh(faceMeshModel, faceFitter, points, frame.size(), 368.118 / 360 * frame.height());
                     const auto weight = [&](const char *name) {
                         const int index = faceMeshModel.expression(name);
@@ -432,13 +474,45 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                     measures.browsDown = both("BrowsDownLeft", "BrowsDownRight");
                     measures.smile = both("MouthSmileLeft", "MouthSmileRight");
                     measures.pucker = weight("LipsPucker");
+                    measures.blink = both("EyeBlinkLeft", "EyeBlinkRight");
+                    QHash<QString, double> named;
+                    if (fit.valid) {
+                        const int count = std::min(faceMeshModel.expressions, int(fit.weights.size()));
+                        for (int e = 0; e < count; ++e)
+                            named.insert(QString::fromLatin1(faceMeshModel.expressionNames.at(e)), double(fit.weights[size_t(e)]));
+                    }
+                    expressionWeights.append(named);
+                } else {
+                    expressionWeights.append(QHash<QString, double>());
                 }
+            } else {
+                expressionWeights.append(QHash<QString, double>());
             }
             const QList<QString> events = faceDetectors[i].update(measures);
             for (const QString &event : events) {
                 faceEventQueue.append({event, int(i)});
                 line(QStringLiteral("face event: %1 (face %2)").arg(event).arg(i));
             }
+        }
+        if (qEnvironmentVariableIntValue("SNAPCAM_SHOW_EXPRESSIONS"))
+            for (const auto &weights : std::as_const(expressionWeights)) {
+                QStringList shown;
+                for (auto it = weights.cbegin(); it != weights.cend(); ++it)
+                    if (it.value() > 0.08)
+                        shown.append(QStringLiteral("%1=%2").arg(it.key()).arg(it.value(), 0, 'f', 2));
+                shown.sort();
+                fprintf(stderr, "expressions: %s\n", qPrintable(shown.join(' ')));
+            }
+        if (host && !expressionWeights.isEmpty()) {
+            const auto give = [scripts = host, weights = expressionWeights](QString &problem) {
+                return scripts->setFaceExpressions(weights, problem);
+            };
+            if (guarded(give, error))
+                scriptState = host->result();
+            else if (host)
+                return QImage();
+            else
+                error.clear();
         }
     }
     if (!candide.isEmpty()) {
@@ -511,6 +585,15 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
             QMatrix4x4 head;
             head.translate(pose->translation);
             head.rotate(pose->rotation);
+            // The face model's points for scripts that pin things to them: in the camera's space, as
+            // the client answers (it applies no camera or object matrix).
+            if (!candide.isEmpty()) {
+                QList<QVector3D> points;
+                points.reserve(candide.vertices.size());
+                for (int vertex = 0; vertex < candide.vertices.size(); ++vertex)
+                    points.append(head.map(attachPoint(binding.faceIndex, {vertex, -1, -1}, {1, 0, 0})));
+                trackedPoints.insert(binding.object, points);
+            }
             if (binding.attachment == 2)
                 head.translate(attachPoint(binding.faceIndex, binding.attachVertex, binding.attachWeight));
             const QMatrix4x4 world = binding.cameraWorld * head;

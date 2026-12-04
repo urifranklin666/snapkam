@@ -62,13 +62,13 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
         item({val("uid", "t:2"), val("type", "Asset.Texture"), val("name", "Picture"),
               grp("provider", {val("type", "Provider.FileTextureProvider"), grp("fileinfo", {val("path", "Files/picture.png")})})}),
         scriptAsset("s:swap", "Files/swap.js"), scriptAsset("s:move", "Files/move.js"), scriptAsset("s:make", "Files/make.js"), scriptAsset("s:madehead", "Files/madehead.js"), scriptAsset("s:lipsfix", "Files/lipsfix.js"), scriptAsset("s:layers", "Files/layers.js"), scriptAsset("s:ontap", "Files/ontap.js"), scriptAsset("s:anim", "Files/anim.js"), scriptAsset("s:faces", "Files/faces.js"), scriptAsset("s:lips", "Files/lips.js"), scriptAsset("s:look", "Files/look.js"), scriptAsset("s:shares", "Files/shares.js"), scriptAsset("s:asks", "Files/asks.js"),
-        scriptAsset("s:tracer", "Files/tracer.js"), scriptAsset("s:bad", "Files/bad.js"),
+        scriptAsset("s:tracer", "Files/tracer.js"), scriptAsset("s:pins", "Files/pins.js"), scriptAsset("s:bad", "Files/bad.js"),
         scriptAsset("s:events", "Files/events.js"), scriptAsset("s:api", "Files/api.js"),
         scriptAsset("s:wrapped", "Files/wrapped.ls"), scriptAsset("s:throws", "Files/throws.js"),
         scriptAsset("s:camera", "Files/camera.js"), scriptAsset("s:st", "Files/st.js"),
         scriptAsset("s:old", "Files/old.js"), scriptAsset("s:oldmixer", "Files/oldmixer.js"),
         scriptAsset("s:older", "Files/older.js"), scriptAsset("s:prefab", "Files/prefab.js"),
-        scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"), scriptAsset("s:child", "Files/childscript.js"), scriptAsset("s:textfill", "Files/textfill.js"), scriptAsset("s:filepick", "Files/filepick.js"), scriptAsset("s:copy", "Files/copydriver.js"),
+        scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"), scriptAsset("s:child", "Files/childscript.js"), scriptAsset("s:textfill", "Files/textfill.js"), scriptAsset("s:filepick", "Files/filepick.js"), scriptAsset("s:expr", "Files/expr.js"), scriptAsset("s:copy", "Files/copydriver.js"),
         scriptAsset("s:tween", "Tween/Fake"),
         scriptAsset("s:usetween", "Files/usesTween.js"),
     };
@@ -247,6 +247,15 @@ static QByteArray sources(const QString &path)
                "    var pin = script.pin.getTransform().getWorldPosition();\n"
                "    script.picture.mainPass.gap = new vec4(a.distance(b), pin.x, pin.y, pin.z);\n"
                "});\n";
+    if (path == "Files/pins.js")
+        return "script.createEvent('UpdateEvent').bind(function () {\n"
+               "    var one = script.head.getBarycentricPos([new vec2(1.9, 1)]);\n"
+               "    var mix = script.head.getBarycentricPos([new vec2(0, 0.5), new vec2(1, 2)]);\n"
+               "    var same = script.head.getPosition(1);\n"
+               "    script.picture.mainPass.pinned = new vec4(one.x, one.y, one.z, same.x);\n"
+               "    script.picture.mainPass.mixed = new vec4(mix.x, mix.y, mix.z, 0);\n"
+               "    try { script.head.getBarycentricPos([new vec2(2, 1)]); script.picture.mainPass.past = 1; } catch (e) {}\n"
+               "});\n";
     if (path == "Files/swap.js")
         return "var size = new vec2(script.other.getWidth(), script.other.control.getHeight());\n"
                "script.picture.mainPass.sizeSeen = size;\n"
@@ -368,6 +377,14 @@ static QByteArray sources(const QString &path)
     if (path == "Files/filepick.js")
         return "script.picture.mainPass.baseTex.control.setFilePickedCallback(function () {});\n"
                "script.picture.mainPass.seen = new vec2(1, 0);\n";
+    if (path == "Files/expr.js")
+        return "script.picture.mainPass.atStart = new vec2(script.head.getExpressionWeightByName('EyeBlinkLeft'), 0);\n"
+               "function onUpdate() {\n"
+               "    script.picture.mainPass.atUpdate = new vec2(script.head.getExpressionWeightByName('EyeBlinkLeft'),\n"
+               "                                                   script.head.getExpressionWeightByName('EyeBlinkRight'));\n"
+               "}\n"
+               "script.createEvent('UpdateEvent').bind(onUpdate);\n"
+               "script.createEvent('BlinkStartedEvent').bind(function () {});\n";
     if (path == "Files/throws.js")
         return "var a = 1;\nundefinedFunction();\n";
     if (path == "Files/wrapped.ls")
@@ -943,6 +960,29 @@ static void proceduralTextures()
           "the material pass points at the made texture");
 }
 
+// The mesh network's expression weights reach a script by name, and the blink event
+// is one this host fires.
+static void expressionWeights()
+{
+    const QJsonObject user = object("o:expr", "ExprUser",
+        {scriptComponent("c:expr", "s:expr", {},
+                         {input("head", "Component.Head", "c:head"), input("picture", "Component.Image", "c:image")}),
+         item({val("uid", "c:head"), val("type", "Component.Head"), val("isenabled", true)})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 &&
+              host.result().runs[0].error.isEmpty(),
+          "a script reads expression weights and binds a blink event");
+    check(host.result().runs[0].waiting.isEmpty(), "a blink event is one the host fires");
+    const auto *atStart = find(host.result(), "atStart");
+    check(atStart && atStart->value == QJsonArray{0, 0}, "before the network runs, a weight is zero");
+    check(host.setFaceExpressions({{{"EyeBlinkLeft", 0.8}, {"EyeBlinkRight", 0.2}}}, error) &&
+              host.update(1.0, 1.0 / 30, error),
+          "the weights are given to the host");
+    const auto *atUpdate = find(host.result(), "atUpdate");
+    check(atUpdate && atUpdate->value == QJsonArray{0.8, 0.2}, "the script reads them by name");
+}
+
 // A texture provider takes the callback the host app would call when a file is picked.
 static void filePickedCallback()
 {
@@ -1165,6 +1205,37 @@ static void trackedHeads()
     check(gap && std::abs(gap->value.toArray().at(0).toDouble() - 5) < 1e-6, "the other keeps its last place");
 }
 
+// Points of a head's fitted face model, as Head.getBarycentricPos and Head.getPosition(index) give them.
+static void facePoints()
+{
+    const QJsonObject head = object("o:head", "Head Binding", {item({val("uid", "c:h"), val("type", "Component.Head"), val("isenabled", true)})});
+    const QJsonObject reader = object("o:r", "Reader",
+                                      {scriptComponent("c:pins", "s:pins", {},
+                                                       {input("picture", "Component.Image", "c:image"), input("head", "Component.Head", "c:h")})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(scene({head, reader}), sources, 0, error), "the pinning script starts");
+    {
+        // A script that fails gets no further calls, so the face that is never seen has a host of its own.
+        LensScriptHost unseen;
+        check(unseen.start(scene({head, reader}), sources, 0, error) && unseen.update(1.0 / 30, 1.0 / 30, error) &&
+                  find(unseen.result(), "pinned") == nullptr && unseen.result().runs[0].error.contains("not tracked"),
+              "with no face tracked the call is an error, not a place");
+    }
+    check(host.setTracked({{"o:head", {QVector3D(0, 0, -50), QQuaternion()}}}, error, {{"o:head", {QVector3D(2, 4, -40), QVector3D(1, 3, -60)}}}) &&
+              host.update(2.0 / 30, 1.0 / 30, error),
+          "a head's points are taken");
+    const auto near = [](const QJsonValue &value, double want) { return std::abs(value.toDouble(99) - want) < 1e-6; };
+    const auto *pinned = find(host.result(), "pinned");
+    QJsonArray seen = pinned ? pinned->value.toArray() : QJsonArray{9, 9, 9, 9};
+    check(near(seen.at(0), 1) && near(seen.at(1), 3) && near(seen.at(2), -60) && near(seen.at(3), 1),
+          "a point's number is cut to a whole number, and getPosition of a number is that point");
+    const auto *mixed = find(host.result(), "mixed");
+    seen = mixed ? mixed->value.toArray() : QJsonArray{9, 9, 9, 9};
+    check(near(seen.at(0), 3) && near(seen.at(1), 8) && near(seen.at(2), -140), "weights are used as given, not made to sum to one");
+    check(find(host.result(), "past") == nullptr, "a number outside the model is an error");
+}
+
 // A LookAt turns its object toward its target, for scripts as for the renderer; one on a hidden object turns nothing.
 static void lookAts()
 {
@@ -1289,6 +1360,7 @@ int main()
     scriptMeshes();
     proceduralTextures();
     filePickedCallback();
+    expressionWeights();
     localizedText();
     copiedScripts();
     mlPlaceholders();
@@ -1296,6 +1368,7 @@ int main()
     faceEvents();
     trackedHeads();
     lookAts();
+    facePoints();
     screenTransforms();
     if (failures)
         return 1;

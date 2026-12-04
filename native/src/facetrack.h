@@ -236,18 +236,24 @@ struct MeshMapRow {
     double weight[3];
 };
 
-inline const std::array<MeshMapRow, 75> &meshMap()
+// `model` says whose points the mesh is: 1 the first landmark model's, 2 the first 468 of the
+// 478-point model's. The two put the same points of the face a little apart (2% of the eye
+// distance on average, 5% at most), so each has its own table, fitted to the same picture.
+inline const std::array<MeshMapRow, 75> &meshMap(int model = 1)
 {
     static const std::array<MeshMapRow, 75> rows = {{
 #include "facemeshmap.inc"
     }};
-    return rows;
+    static const std::array<MeshMapRow, 75> newer = {{
+#include "facemeshmap2.inc"
+    }};
+    return model == 2 ? newer : rows;
 }
 
-inline std::array<QPointF, 75> facePointsFromMesh(const MeshPoints &mesh)
+inline std::array<QPointF, 75> facePointsFromMesh(const MeshPoints &mesh, int model = 1)
 {
     std::array<QPointF, 75> points;
-    const auto &rows = meshMap();
+    const auto &rows = meshMap(model);
     for (size_t i = 0; i < points.size(); ++i)
         points[i] = mesh[rows[i].index[0]] * rows[i].weight[0] + mesh[rows[i].index[1]] * rows[i].weight[1] +
                     mesh[rows[i].index[2]] * rows[i].weight[2];

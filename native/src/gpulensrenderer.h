@@ -170,6 +170,7 @@ private:
     };
     QList<Resolved> resolvedLists;
     int assigned = 0;
+    QHash<QString, QList<QVector3D>> trackedPoints; // each head's face-model points, alongside trackedHeads
     QHash<QString, std::pair<QVector3D, QQuaternion>> trackedHeads; // by scene object, decided this frame for the scripts at the next
     std::optional<QList<QList<QPointF>>> trackedFaces; // each face's points from 0 to 1, for the scripts at the next frame
     QList<FaceEventDetector> faceDetectors;        // by face index

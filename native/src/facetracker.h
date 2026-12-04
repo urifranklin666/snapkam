@@ -4,6 +4,8 @@
 #include <QStringList>
 #include <memory>
 
+constexpr int meshExpressionScores = 52;
+
 class FaceTracker {
 public:
     FaceTracker();
@@ -28,6 +30,11 @@ public:
     // The mesh model's 468 raw points for each face being followed, in frame
     // pixels. For calibrating how landmarks are taken from them.
     QList<QList<QPointF>> meshPoints() const;
+    // What the helper read besides the points, for the same faces in the same order: the 52
+    // expression scores of the open blendshape model (meshExpressionScores of them, in its own
+    // order, "_neutral" first), then ten iris points as x, y in frame pixels (five for the eye on
+    // the picture's left... see tools/face_landmarks.py). Empty lists from a helper without them.
+    QList<QList<float>> meshExtras() const;
     // Counts since load, for judging the tracking on a live camera.
     QString summary() const;
     // What happened to faces since the last call (found, dropped, corrected,

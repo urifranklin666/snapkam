@@ -20,6 +20,17 @@ class FaceLandmarkTests(unittest.TestCase):
         self.assertEqual(answered, 2)  # the incomplete third crop is dropped
         self.assertEqual(sink.getvalue(), b'2 2\n' + struct.pack('<7f', *[0.0] * 6, 0.25) + struct.pack('<7f', *[9.0] * 6, 0.25))
 
+    def test_further_numbers_follow_the_score(self):
+        source = io.BytesIO(bytes(12))
+        sink = io.BytesIO()
+        serve(lambda crop: ([1.0] * 6 + [7.0, 8.0], 0.25), 2, 2, source, sink, extra=2)
+        self.assertEqual(sink.getvalue(), b'2 2 2\n' + struct.pack('<9f', *[1.0] * 6, 0.25, 7.0, 8.0))
+
+    def test_another_model_is_announced(self):
+        sink = io.BytesIO()
+        serve(lambda crop: ([1.0] * 4, 0.5), 2, 1, io.BytesIO(b''), sink, extra=1, model=2)
+        self.assertEqual(sink.getvalue(), b'2 1 1 2\n')
+
     def test_serving_rejects_another_number_of_points(self):
         with self.assertRaises(ValueError):
             serve(lambda crop: ([0.0] * 3, 1.0), 2, 2, io.BytesIO(bytes(12)), io.BytesIO())

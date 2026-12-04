@@ -20,7 +20,8 @@ mkdir -p "$(dirname "$out")"
 items=()
 for item in "Snap Camera/CoreResources.bundle" runtime/ravenous-catalog/catalog.json runtime/ravenous-catalog/assets \
     runtime/lens-thumbnails runtime/lens-tags.json runtime/face-mesh-model runtime/face-landmarks/face_detection_full_range.tflite \
-    runtime/face-landmarks/face_landmark.tflite runtime/segmentation/selfie-landscape.onnx runtime/hair-mask/selfie_multiclass_256x256.tflite \
+    runtime/face-landmarks/face_landmark.tflite runtime/face-landmarks/face_landmarks_detector.tflite runtime/face-landmarks/face_blendshapes.tflite \
+    runtime/segmentation/selfie-landscape.onnx runtime/hair-mask/selfie_multiclass_256x256.tflite \
     native/build/face-deps/share/shape_predictor_68_face_landmarks.dat; do
     if [[ -e "$item" ]]; then
         items+=("$item")

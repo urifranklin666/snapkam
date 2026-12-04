@@ -53,6 +53,21 @@ int main(int argc, char **argv)
                 continue;
             ++count;
             withFace += !tracker.locate(frame, 640).isEmpty(); // as the live engine does
+            // SNAPCAM_DUMP_MESH=FILE: one line per frame with a face, "name x y ... | extras", the first
+            // face's 468 raw points and what the helper said besides. For fitting the point tables.
+            static FILE *dump = qEnvironmentVariableIsSet("SNAPCAM_DUMP_MESH") ? fopen(qgetenv("SNAPCAM_DUMP_MESH").constData(), "w") : nullptr;
+            const auto meshes = tracker.meshPoints();
+            if (dump && !meshes.isEmpty()) {
+                fprintf(dump, "%s", qPrintable(name));
+                for (const QPointF &point : meshes[0])
+                    fprintf(dump, " %.3f %.3f", point.x(), point.y());
+                fprintf(dump, " |");
+                const auto extras = tracker.meshExtras();
+                for (float value : extras.isEmpty() ? QList<float>() : extras[0])
+                    fprintf(dump, " %.4f", double(value));
+                fprintf(dump, "\n");
+                fflush(dump);
+            }
             for (const QString &event : tracker.takeEvents())
                 printf("%s\n", qPrintable(event));
         }

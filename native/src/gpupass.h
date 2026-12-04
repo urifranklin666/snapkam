@@ -35,6 +35,9 @@ struct GpuTexture {
     int wrapU = 0;     // 0 clamp, 1 repeat, 2 mirrored repeat
     int wrapV = 0;
     bool mipmaps = false;
+    // Smaller copies the file itself carries (an environment map with its blurred levels in a strip
+    // below it), largest first. When set they are used as they are and none are made.
+    QList<QImage> levels;
     // Part of the image that one animation frame covers, in texture
     // coordinates (x, y, width, height). Empty when the whole image is used.
     QRectF region;

@@ -91,10 +91,15 @@ public:
     // Where tracking has put scene objects (tracked heads), by object UID: a
     // position and a rotation in the world. Scripts asking where such an object,
     // or one below it, is get these. An object given once keeps its last place.
-    bool setTracked(const QHash<QString, std::pair<QVector3D, QQuaternion>> &places, QString &error);
+    // `points` are, for a head, the points of its fitted face model (Candide's 115, shaped and posed,
+    // in the camera's space): what Head.getBarycentricPos and Head.getPosition(index) answer from.
+    bool setTracked(const QHash<QString, std::pair<QVector3D, QQuaternion>> &places, QString &error,
+                    const QHash<QString, QList<QVector3D>> &points = {});
     // The faces tracking found in a frame, each as its points on the screen with x and y
     // from 0 to 1 (y from the top). Heads answer scripts' getFacesCount and getLandmark from these.
     bool setFaces(const QList<QList<QPointF>> &faces, QString &error);
+    // The face mesh network's expression weights, per face, by name ("EyeBlinkLeft" ...).
+    bool setFaceExpressions(const QList<QHash<QString, double>> &weights, QString &error);
     // Every script's current status, and every write so far in the order made.
     LensScriptResult &result() { return state; }
 

@@ -1162,7 +1162,13 @@ const char prelude[] = R"JS(
                 };
                 // The engine's head has no expression basis, so the request is accepted and nothing changes.
                 m.setNeedsExpressionWeights = function () { return function () {}; };
-                m.getExpressionWeightByName = function () { return function () { return 0; }; };
+                m.getExpressionWeightByName = function () {
+                    return function (name) {
+                        var set = state[uid] && state[uid].faceIndex;
+                        var face = faceExpressions[set !== undefined ? +set : (info.faceIndex || 0)];
+                        return face && face[name] !== undefined ? +face[name] : 0;
+                    };
+                };
                 // The older names. `getPosition2d` is taken to answer as `getLandmark` does, and `getSize` with
                 // the face's extent on a screen that runs from -1 to 1 (twice the extent in those 0-to-1 units):
                 // the one template that uses them ("lipsFix": lip gap over half the size's y, under 0.03) then
@@ -1184,16 +1190,33 @@ const char prelude[] = R"JS(
                 m.setAttachmentPointType = function () {
                     return function (type) { record('property', uid, info.type, 'attachmentPointType', +type || 0); };
                 };
-                // The point the barycentric weights select. The engine has no per-face
-                // vertex table, so the tracked head's own place stands in for it.
+                // A point of the face's fitted model (Candide's 115 points, with the face's shape,
+                // expression and pose), as the client's code has it: each pair is (point, weight), the
+                // point's number is cut to a whole number, the weights are used as given, a number
+                // outside the model or a face that is not tracked is an error. The answer is in the
+                // camera's space, in centimetres.
+                var facePoint = function (index) {
+                    var place = trackedPlaces[info.object];
+                    if (!place || !place.points) throw new Error('Head is not tracked!');
+                    var count = place.points.length / 3;
+                    index = index < 0 ? Math.ceil(index) : Math.floor(index);
+                    if (!(index >= 0 && index < count)) throw new Error('index = ' + index + ' is out of range = ' + count + '!');
+                    return new vec3(place.points[index * 3], place.points[index * 3 + 1], place.points[index * 3 + 2]);
+                };
                 m.getBarycentricPos = function () {
-                    return function (weights) {
-                        var place = trackedPlaces[info.object];
-                        return place ? copyVec(place.p) : new vec3(0, 0, 0);
+                    return function (pairs) {
+                        var sum = new vec3(0, 0, 0);
+                        for (var i = 0; pairs && i < pairs.length; i++) {
+                            var point = facePoint(+pairs[i].x), weight = +pairs[i].y;
+                            sum.x += point.x * weight; sum.y += point.y * weight; sum.z += point.z * weight;
+                        }
+                        return sum;
                     };
                 };
+                // With a number, that point of the model; without one, the head's own place.
                 m.getPosition = function () {
-                    return function () {
+                    return function (index) {
+                        if (index !== undefined) return facePoint(+index);
                         var place = trackedPlaces[info.object];
                         return place ? copyVec(place.p) : new vec3(0, 0, 0);
                     };
@@ -2130,7 +2153,7 @@ const char prelude[] = R"JS(
             });
         });
     }
-    var faceEvents = ['FaceFoundEvent', 'FaceLostEvent', 'MouthOpenedEvent', 'MouthClosedEvent', 'BrowsRaisedEvent', 'BrowsLoweredEvent',
+    var faceEvents = ['FaceFoundEvent', 'FaceLostEvent', 'MouthOpenedEvent', 'MouthClosedEvent', 'BlinkStartedEvent', 'BlinkFinishedEvent', 'BrowsRaisedEvent', 'BrowsLoweredEvent',
                       'BrowsReturnedToNormalEvent', 'SmileStartedEvent', 'SmileFinishedEvent', 'KissStartedEvent', 'KissFinishedEvent'];
     var hostFired = faceEvents.concat(['OnStartEvent', 'TurnOnEvent', 'UpdateEvent', 'LateUpdateEvent', 'DelayedCallbackEvent',
                      'TapEvent', 'TouchStartEvent', 'TouchEndEvent']);
@@ -2206,11 +2229,17 @@ const char prelude[] = R"JS(
         var given = JSON.parse(json);
         Object.keys(given).forEach(function (uid) {
             var v = given[uid];
-            trackedPlaces[uid] = { p: new vec3(v[0], v[1], v[2]), r: new quat(v[3], v[4], v[5], v[6]) };
+            trackedPlaces[uid] = { p: new vec3(v[0], v[1], v[2]), r: new quat(v[3], v[4], v[5], v[6]), points: v.length > 7 ? v.slice(7) : null };
         });
         return report();
     };
 
+    // The face mesh network's expression weights, one object per face, by name.
+    var faceExpressions = [];
+    G.__lensExpressions = function (json) {
+        faceExpressions = JSON.parse(json);
+        return report();
+    };
     // The faces tracking found: [[x0, y0, x1, y1, ...], ...], each from 0 to 1.
     G.__lensFaces = function (json) {
         trackedFaces = JSON.parse(json);
@@ -2916,7 +2945,8 @@ bool LensScriptHost::tap(double x, double y, QString &error)
     return collect(duk_pcall(heap->context, 2) == 0, error);
 }
 
-bool LensScriptHost::setTracked(const QHash<QString, std::pair<QVector3D, QQuaternion>> &places, QString &error)
+bool LensScriptHost::setTracked(const QHash<QString, std::pair<QVector3D, QQuaternion>> &places, QString &error,
+                                const QHash<QString, QList<QVector3D>> &points)
 {
     if (!heap->context || places.isEmpty())
         return true;
@@ -2924,10 +2954,33 @@ bool LensScriptHost::setTracked(const QHash<QString, std::pair<QVector3D, QQuate
     for (auto it = places.cbegin(); it != places.cend(); ++it) {
         const QVector3D &p = it->first;
         const QQuaternion &q = it->second;
-        json.insert(it.key(), QJsonArray{p.x(), p.y(), p.z(), q.scalar(), q.x(), q.y(), q.z()});
+        QJsonArray entry{p.x(), p.y(), p.z(), q.scalar(), q.x(), q.y(), q.z()};
+        for (const QVector3D &point : points.value(it.key())) {
+            entry.append(point.x());
+            entry.append(point.y());
+            entry.append(point.z());
+        }
+        json.insert(it.key(), entry);
     }
     const QByteArray text = QJsonDocument(json).toJson(QJsonDocument::Compact);
     duk_get_global_string(heap->context, "__lensTracked");
+    duk_push_lstring(heap->context, text.constData(), duk_size_t(text.size()));
+    return collect(duk_pcall(heap->context, 1) == 0, error);
+}
+
+bool LensScriptHost::setFaceExpressions(const QList<QHash<QString, double>> &weights, QString &error)
+{
+    if (!heap->context)
+        return true;
+    QJsonArray json;
+    for (const QHash<QString, double> &face : weights) {
+        QJsonObject object;
+        for (auto it = face.constBegin(); it != face.constEnd(); ++it)
+            object.insert(it.key(), it.value());
+        json.append(object);
+    }
+    const QByteArray text = QJsonDocument(json).toJson(QJsonDocument::Compact);
+    duk_get_global_string(heap->context, "__lensExpressions");
     duk_push_lstring(heap->context, text.constData(), duk_size_t(text.size()));
     return collect(duk_pcall(heap->context, 1) == 0, error);
 }

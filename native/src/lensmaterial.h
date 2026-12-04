@@ -298,6 +298,10 @@ struct LensResolveCache {
     // Every animated texture a resolve has met, by asset UID (ordered, so that
     // lensAnimationState lists them the same way each time).
     QMap<QString, QJsonArray> animatedProviders;
+    // Video frames decoded so far, by asset UID (the frame index at the time asked for)
+    // and the pictures themselves by "member:frame".
+    QMap<QString, int> videoFrameByUid;
+    QHash<QString, QImage> videoFrames;
 };
 
 // The frame each animated texture met so far shows at `time`. Two times with

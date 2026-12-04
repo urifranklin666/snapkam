@@ -101,6 +101,22 @@ int main()
     check(fresh.update(seen) == (QList<QString>{"MouthClosedEvent", "SmileFinishedEvent"}), "ending it does");
     seen.mouth = 0.6;
     check(fresh.update(seen) == QList<QString>{"MouthOpenedEvent"}, "and so does starting again");
+    // A blink is the mesh network's eye closure crossing a half.
+    FaceEventDetector blinks;
+    FaceMeasures eyes;
+    eyes.found = true;
+    eyes.blink = 0.1;
+    blinks.update(eyes); // the face found
+    check(!blinks.update(eyes).contains("BlinkStartedEvent"), "open eyes bring nothing");
+    eyes.blink = 0.8;
+    check(blinks.update(eyes).contains("BlinkStartedEvent"), "closed eyes are reported");
+    eyes.blink = 0.7;
+    check(!blinks.update(eyes).contains("BlinkStartedEvent"), "staying closed brings nothing");
+    eyes.blink = 0.2;
+    check(blinks.update(eyes).contains("BlinkFinishedEvent"), "open eyes again are reported");
+    eyes.blink = -1;
+    check(!blinks.update(eyes).contains("BlinkStartedEvent") && !blinks.update(eyes).contains("BlinkFinishedEvent"),
+          "a face without the mesh measure says nothing about blinking");
     FaceEventDetector shut;
     seen.mouth = 0.05;
     check(shut.update(seen) == QList<QString>{"FaceFoundEvent"}, "a shut mouth when first seen brings no event");

@@ -199,7 +199,7 @@ QImage featherMask(const QImage &image, float sharpness)
 }
 
 // Uploads with the bottom row first, the origin the engine's textures use.
-GLuint uploadTexture(const QImage &image, int filter, int wrapU, int wrapV, bool mipmaps)
+GLuint uploadTexture(const QImage &image, int filter, int wrapU, int wrapV, bool mipmaps, const QList<QImage> &levels = {})
 {
     const QImage pixels = image.convertToFormat(QImage::Format_RGBA8888).flipped(Qt::Vertical);
     GLuint texture = 0;
@@ -213,9 +213,18 @@ GLuint uploadTexture(const QImage &image, int filter, int wrapU, int wrapV, bool
     // Smaller copies are made only when the Lens asks for them. Filtering mode 2 (trilinear) without
     // them is plain linear: a colour table read in tiles (lookup.lsmat, 256 by 16) jumps a tile's
     // width where blue crosses a step, and a smaller copy picked there speckles every such line.
-    const bool mips = mipmaps;
-    if (mips)
+    const bool mips = mipmaps || !levels.isEmpty();
+    if (!levels.isEmpty()) {
+        for (int level = 0; level < levels.size(); ++level) {
+            const QImage smaller = levels[level].convertToFormat(QImage::Format_RGBA8888).flipped(Qt::Vertical);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, smaller.bytesPerLine() / 4);
+            glTexImage2D(GL_TEXTURE_2D, level + 1, GL_RGBA8, smaller.width(), smaller.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, smaller.constBits());
+        }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, int(levels.size()));
+    } else if (mips) {
         glGenerateMipmap(GL_TEXTURE_2D);
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter == 0 ? GL_NEAREST : GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                     filter == 0 ? GL_NEAREST : mips ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
@@ -1224,7 +1233,8 @@ bool GpuPassRunner::draw(const QList<GpuPass> &passes, const GpuMesh *mesh, doub
                             if (!cached.texture)
                                 cached.texture = candidate.compressedLevels.isEmpty()
                                                      ? uploadTexture(level ? withBlackGround(picture) : picture, candidate.filter,
-                                                                     candidate.wrapU, candidate.wrapV, candidate.mipmaps)
+                                                                     candidate.wrapU, candidate.wrapV, candidate.mipmaps,
+                                                                     level ? QList<QImage>() : candidate.levels)
                                                      : uploadCompressed(candidate);
                             cached.lastUsed = frameNumber;
                             texture = cached.texture;

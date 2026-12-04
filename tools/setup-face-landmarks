@@ -25,4 +25,16 @@ fetch() { # name, sha256
 }
 fetch face_landmark.tflite 1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814
 fetch face_detection_full_range.tflite 3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b
+# The face landmarker bundle (Apache-2.0, published by Google): its 478-point landmark model
+# (with irises) and its blendshape model read a face's expression; tools/face_landmarks.py uses
+# them when they are there.
+bundle_sum=64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+if [[ ! -f "$target/face_blendshapes.tflite" || ! -f "$target/face_landmarks_detector.tflite" ]]; then
+    scratch=$(mktemp -d)
+    curl --fail --location --retry 2 -o "$scratch/face_landmarker.task" \
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+    echo "$bundle_sum  $scratch/face_landmarker.task" | sha256sum --check
+    unzip -q -o "$scratch/face_landmarker.task" face_blendshapes.tflite face_landmarks_detector.tflite -d "$target"
+    rm -r -- "$scratch"
+fi
 echo "Face landmarks are ready: snapkam --gpu-engine starts tools/face_landmarks.py and tools/face_detector.py by itself."

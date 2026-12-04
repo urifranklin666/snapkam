@@ -24,6 +24,8 @@ struct FaceMeasures {
     // From the face mesh network, when it ran (-1 when it did not): how far the
     // jaw is open, the brows up, the brows down, the mouth smiling, the lips puckered.
     double jawOpen = -1, browsUp = -1, browsDown = -1, smile = -1, pucker = -1;
+    // How far the eyes are closed, from the mesh network (EyeBlinkLeft/Right); -1 without it.
+    double blink = -1;
     // False when the head is turned so far that brows and mouth corners are not to be trusted.
     bool frontal = true;
 };
@@ -62,10 +64,21 @@ public:
                     events.append("KissFinishedEvent");
                 if (std::exchange(brows, 0) != 0)
                     events.append("BrowsReturnedToNormalEvent");
+                if (std::exchange(blinking, false))
+                    events.append("BlinkFinishedEvent");
             }
         }
         if (!face.found)
             return events;
+        // A blink is the mesh network's eye closure crossing a half; the threshold is this
+        // engine's, like the other events' (the original's analyzer was not read).
+        if (face.blink >= 0) {
+            const bool closed = face.blink >= 0.5;
+            if (closed != blinking) {
+                blinking = closed;
+                events.append(closed ? "BlinkStartedEvent" : "BlinkFinishedEvent");
+            }
+        }
         const double open = std::max(face.mouth, face.jawOpen);
         // A mouth open when the face is first seen has opened: the original toggles on it (Lens
         // 59919690880, captured on an open-mouthed still). A smile then is taken as it is and brings
@@ -136,7 +149,7 @@ public:
     void reset() { *this = FaceEventDetector(); }
 
 private:
-    bool found = false, mouthOpen = false, smiling = false, kissing = false, haveRest = false;
+    bool found = false, mouthOpen = false, smiling = false, kissing = false, haveRest = false, blinking = false;
     int brows = 0; // 1 raised, -1 lowered
     double restUp = 0, restDown = 0;
 };

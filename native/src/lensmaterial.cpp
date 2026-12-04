@@ -13,6 +13,8 @@
 #include <QBuffer>
 #include <QDir>
 #include <QImageReader>
+#include <QProcess>
+#include <QTemporaryFile>
 #include <QHash>
 #include <QtEndian>
 #include <algorithm>
@@ -87,6 +89,65 @@ struct Assets {
     QHash<QString, std::shared_ptr<GpuMesh3D>> scriptMeshes; // meshes scripts built, by mesh asset UID
 };
 
+// A JPEG file can say in its comments that it is more than a picture, and the client acts on it
+// when it decodes one (read from its code, see "Environment maps as the client reads them" in
+// lens-engine.md):
+// - "mipmaps: true": the picture is the top two thirds; the strip below holds its smaller copies,
+//   already blurred, each half the size of the last, side by side from the left.
+// - "hdr: true": each 8-bit value stands for a radiance from a fixed table (up to 49), kept as
+//   colour over a divisor with the divisor's inverse in alpha, which the Lens's shader undoes.
+void applyJpegTags(const QByteArray &data, GpuTexture &texture)
+{
+    static const float radiance[256] = {
+#include "hdrtable.inc"
+    };
+    bool hdr = false, levels = false;
+    for (qsizetype at = 2; at + 4 <= data.size() && quint8(data[at]) == 0xff;) {
+        const int marker = quint8(data[at + 1]);
+        const qsizetype length = (quint8(data[at + 2]) << 8) | quint8(data[at + 3]);
+        if (marker == 0xda || length < 2 || at + 2 + length > data.size())
+            break;
+        if (marker == 0xfe) {
+            const QByteArray comment = data.mid(at + 4, length - 2).trimmed();
+            hdr = hdr || comment == "hdr: true";
+            levels = levels || comment == "mipmaps: true";
+        }
+        at += 2 + length;
+    }
+    if (texture.image.isNull() || (!hdr && !levels))
+        return;
+    QList<QImage> pictures{texture.image.convertToFormat(QImage::Format_RGBA8888)};
+    if (levels) {
+        const QImage whole = pictures.takeFirst();
+        const int width = whole.width(), height = whole.height() * 2 / 3;
+        pictures.append(whole.copy(0, 0, width, height));
+        int count = 0;
+        while ((std::max(width, height) >> (count + 1)) > 0)
+            ++count;
+        for (int level = 1; level <= count; ++level) {
+            const QRect part(width - (width >> (level - 1)), height, std::max(1, width >> level), std::max(1, height >> level));
+            if (!whole.rect().contains(part))
+                break;
+            pictures.append(whole.copy(part));
+        }
+    }
+    if (hdr)
+        for (QImage &picture : pictures)
+            for (int y = 0; y < picture.height(); ++y) {
+                uchar *row = picture.scanLine(y);
+                for (int x = 0; x < picture.width(); ++x, row += 4) {
+                    const float r = radiance[row[0]], g = radiance[row[1]], b = radiance[row[2]];
+                    const float most = std::max({r, g, b, 1.0f});
+                    row[0] = uchar(std::min(255.0f, 255 * r / most + 0.5f));
+                    row[1] = uchar(std::min(255.0f, 255 * g / most + 0.5f));
+                    row[2] = uchar(std::min(255.0f, 255 * b / most + 0.5f));
+                    row[3] = uchar(std::min(255.0f, 255 / most + 0.5f));
+                }
+            }
+    texture.image = pictures.takeFirst();
+    texture.levels = pictures;
+}
+
 bool loadTextureFile(const QByteArray &zip, const QJsonArray &provider, GpuTexture &texture, QString &error,
                      LensResolveCache *cache)
 {
@@ -95,6 +156,7 @@ bool loadTextureFile(const QByteArray &zip, const QJsonArray &provider, GpuTextu
         // Only the pixel data comes from the file; the rest of `texture` is the caller's.
         const GpuTexture &stored = cache->textures[name];
         texture.image = stored.image;
+        texture.levels = stored.levels;
         texture.compressedLevels = stored.compressedLevels;
         texture.compressedSize = stored.compressedSize;
         texture.compressedAlpha = stored.compressedAlpha;
@@ -105,6 +167,8 @@ bool loadTextureFile(const QByteArray &zip, const QJsonArray &provider, GpuTextu
         error = QStringLiteral("Could not decode texture %1 (%2).").arg(texture.name, QString::fromUtf8(name));
         return false;
     }
+    if (name.endsWith(".jpeg") || name.endsWith(".jpg"))
+        applyJpegTags(data, texture);
     if (cache)
         cache->textures.insert(name, texture);
     return true;
@@ -256,6 +320,54 @@ bool resolveAnimatedTexture(const QByteArray &zip, const QJsonArray &provider, d
     return true;
 }
 
+// A video texture: the frame the client would show at `time`, decoded with ffmpeg (the
+// same decoder the system has; Qt's is not usable without an event loop here). The video
+// is 30 frames a second in every captured Lens; looping is the file's automatic play.
+bool resolveVideoTexture(const QByteArray &zip, const QJsonArray &provider, const QString &uid, double time,
+                         GpuTexture &texture, QString &error, LensResolveCache *cache)
+{
+    const QByteArray name = memberName(filePath(provider));
+    const int frame = int(std::floor(std::max(0.0, time) * 30.0));
+    if (cache) {
+        cache->videoFrameByUid.insert(uid, frame);
+        const QString key = QString::fromUtf8(name) + ':' + QString::number(frame);
+        if (cache->videoFrames.contains(key)) {
+            texture.image = cache->videoFrames.value(key);
+            return true;
+        }
+    }
+    const QByteArray data = archiveMember(zip, name, 64 * 1024 * 1024);
+    if (data.isEmpty()) {
+        error = QStringLiteral("Could not read the video %1.").arg(QString::fromUtf8(name));
+        return false;
+    }
+    QTemporaryFile file;
+    if (!file.open() || file.write(data) != data.size()) {
+        error = QStringLiteral("Could not write the video %1 to decode it.").arg(QString::fromUtf8(name));
+        return false;
+    }
+    file.flush();
+    QProcess ffmpeg;
+    ffmpeg.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-ss"),
+                  QString::number(double(frame) / 30.0, 'f', 3), QStringLiteral("-i"), file.fileName(),
+                  QStringLiteral("-frames:v"), QStringLiteral("1"), QStringLiteral("-f"), QStringLiteral("image2pipe"),
+                  QStringLiteral("-vcodec"), QStringLiteral("png"), QStringLiteral("-")});
+    if (!ffmpeg.waitForFinished(20000)) {
+        error = QStringLiteral("Decoding the video %1 timed out.").arg(QString::fromUtf8(name));
+        return false;
+    }
+    QImage image;
+    if (!image.loadFromData(ffmpeg.readAllStandardOutput()) || image.isNull()) {
+        error = QStringLiteral("Could not decode a frame of the video %1.").arg(QString::fromUtf8(name));
+        return false;
+    }
+    texture.image = image.convertToFormat(QImage::Format_RGBA8888);
+    if (cache)
+        cache->videoFrames.insert(QString::fromUtf8(name) + ':' + QString::number(frame), texture.image);
+    return true;
+}
+
 // `uid` names the texture asset; the property supplies the sampler settings.
 bool resolveTexture(const QByteArray &zip, const Assets &assets, const QJsonArray &property, const QString &uid,
                     GpuTexture &texture, QString &error)
@@ -293,6 +405,10 @@ bool resolveTexture(const QByteArray &zip, const Assets &assets, const QJsonArra
     if (type == "Provider.FaceTextureProvider") {
         texture.segmentation = QStringLiteral("face texture ") + uid;
         return true;
+    }
+    if (type == "Provider.VideoTextureProvider") {
+        assets.animated = true; // the frame depends on time, so the draw list does too
+        return resolveVideoTexture(zip, provider, uid, assets.time, texture, error, assets.cache);
     }
     if (type == "Provider.AnimatedTextureFileProvider") {
         assets.animated = true;
@@ -808,8 +924,8 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                     if (intensity > 0)
                         lights.ambient.append(QVector3D(color.at(0).toDouble(1), color.at(1).toDouble(1), color.at(2).toDouble(1)) * intensity);
                 } else if (kind == 4 || kind == 6) {
-                    // Environment maps are sampled like any trilinear, horizontally repeating texture.
-                    const QJsonArray sampler{QJsonObject{{"name", "filteringmode"}, {"value", 2}}, QJsonObject{{"name", "wrapmodeU"}, {"value", 1}},
+                    // Environment maps are sampled trilinear and held at their edges, as the client's one sampler for them has it.
+                    const QJsonArray sampler{QJsonObject{{"name", "filteringmode"}, {"value", 2}}, QJsonObject{{"name", "wrapmodeU"}, {"value", 0}},
                                              QJsonObject{{"name", "wrapmodeV"}, {"value", 0}}, QJsonObject{{"name", "mipmaps"}, {"value", true}}};
                     QString problem;
                     GpuTexture diffuse, specular;
@@ -2402,6 +2518,8 @@ QList<int> lensAnimationState(const LensResolveCache &cache, double time)
     QList<int> state;
     for (auto it = cache.animatedProviders.cbegin(); it != cache.animatedProviders.cend(); ++it)
         state.append(animatedFrame(it.value(), time));
+    for (auto it = cache.videoFrameByUid.cbegin(); it != cache.videoFrameByUid.cend(); ++it)
+        state.append(it.value());
     return state;
 }
 
