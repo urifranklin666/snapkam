@@ -49,13 +49,77 @@ struct LensHairSettings {
     // size are chosen by eye on three Lenses (59224420875, 59358780880, 59477390881).
     QVector3D gravity{0, -0.7f, 0};
     float bendStiffness = 1000;
+    // The component's own solver settings, as the scene stores them (dumped for 47 captured
+    // Lenses in runtime/scratch/tools/hairparams.tsv). The settle reads them per component.
+    float stretchStiffness = 0, twistStiffness = 0, collapseStiffness = 0, preserveStiffness = 0;
+    float damping = 0, friction = 0;
+    bool colliderCollision = true;
+    float colliderStiffness = 0, colliderFriction = 0;
+    bool strandCollision = false;
+    float strandRadius = 0, strandStiffness = 0, strandFriction = 0;
+    int solverFrameRate = 30;
     // The head the hair may not enter, in the same space as the guides: an ellipsoid. A Lens's own
     // collider replaces these (the box of its shape); they stand for a Lens that names none.
     QVector3D headCentre{0, 6, -0.8f}, headRadii{8.4f, 10.8f, 10.2f};
     float colliderOffset = 0.8f;
+    // A guide that has been relaxed by settleGuides: the strands are grown from it as it
+    // stands, without the analytic bend (gravity and the head already had their say).
+    bool settled = false;
     // Where the finished strands go: from the head's space, where they are grown and bent, to the space they are drawn in.
     QMatrix4x4 place;
 };
+
+// Relax each guide under gravity (which already includes wind) until it stops moving:
+// the steady shape the client's hair simulation reaches. The root stays where the author
+// put it, distance constraints keep each piece's rest length, `preserveStiffness` pulls
+// weakly toward the drawn shape, `bendStiffness` keeps each piece pointing as drawn, and
+// the head is an ellipsoid the hair may not enter. No twist, collapse or strand-strand
+// collision yet; the judge decides whether those are needed.
+inline void settleGuides(QList<QList<QVector3D>> &curves, const LensHairSettings &settings)
+{
+    const QVector3D gravity = settings.gravity;
+    if (gravity.lengthSquared() < 1e-6f)
+        return;
+    const QVector3D radii = settings.headRadii + QVector3D(1, 1, 1) * settings.colliderOffset;
+    const float preserve = std::clamp(settings.preserveStiffness * 0.02f, 0.0f, 0.5f);
+    const float bend = settings.bendStiffness > 0 ? std::clamp(settings.bendStiffness / 2000.0f, 0.0f, 0.8f) : 0.0f;
+    const float step = 0.02f;
+    for (QList<QVector3D> &curve : curves) {
+        const int n = curve.size();
+        if (n < 2)
+            continue;
+        const QList<QVector3D> rest = curve;
+        QList<float> length(n);
+        for (int i = 1; i < n; ++i)
+            length[i] = (rest[i] - rest[i - 1]).length();
+        for (int iteration = 0; iteration < 120; ++iteration) {
+            for (int i = 1; i < n; ++i)
+                curve[i] += gravity * step;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int i = 1; i < n; ++i) {
+                    const QVector3D piece = curve[i] - curve[i - 1];
+                    const float len = piece.length();
+                    if (len > 1e-6f)
+                        curve[i] -= piece * ((len - length[i]) / len);
+                }
+            }
+            if (preserve > 0)
+                for (int i = 1; i < n; ++i)
+                    curve[i] += (rest[i] - curve[i]) * preserve;
+            if (bend > 0)
+                for (int i = 1; i < n; ++i) {
+                    const QVector3D ideal = curve[i - 1] + (rest[i] - rest[i - 1]).normalized() * length[i];
+                    curve[i] += (ideal - curve[i]) * bend * 0.2f;
+                }
+            if (settings.colliderCollision)
+                for (int i = 1; i < n; ++i) {
+                    const QVector3D from = (curve[i] - settings.headCentre) / radii;
+                    if (from.lengthSquared() < 1.0f && from.lengthSquared() > 1e-6f)
+                        curve[i] = settings.headCentre + from.normalized() * radii;
+                }
+        }
+    }
+}
 
 // `count` points evenly spaced along a polyline, or along its first `part` (0 to 1).
 inline QList<QVector3D> resampleStrand(const QList<QVector3D> &points, int count, float part = 1)
@@ -181,9 +245,12 @@ inline QList<std::shared_ptr<GpuMesh3D>> buildHairMeshes(const QList<QList<QVect
             const float most = settings.bendStiffness <= 1 ? 4.0f : 1.6f + std::min(2.4f, strength);
             const float sway = most * (1 - std::exp(-strength));
             const bool collide = sway >= 0.5f; // hair that keeps its drawn shape was drawn clear of the head
-            if (sway > 0.05f) {
+            if (!settings.settled && sway > 0.05f) {
                 const QVector3D toward = settings.gravity / pull;
                 const QVector3D radii = settings.headRadii + QVector3D(1, 1, 1) * settings.colliderOffset;
+                QList<float> pieceLength(n, 0); // what each piece had before the turn
+                for (int j = 1; j < n; ++j)
+                    pieceLength[j] = (points[j] - points[j - 1]).length();
                 QList<QVector3D> bent = points;
                 for (int j = 1; j < n; ++j) {
                     const QVector3D piece = points[j] - points[j - 1];
@@ -195,6 +262,19 @@ inline QList<std::shared_ptr<GpuMesh3D>> buildHairMeshes(const QList<QList<QVect
                     if (collide && from.lengthSquared() < 1 && from.lengthSquared() > 1e-6f)
                         point = settings.headCentre + from.normalized() * radii;
                     bent[j] = point;
+                }
+                // Lifting a point onto the head lengthens the piece below it. Two projections
+                // put the drawn lengths back, then the head is respected once more.
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int j = 1; j < n; ++j) {
+                        const QVector3D piece = bent[j] - bent[j - 1];
+                        const float len = piece.length();
+                        if (len > 1e-6f)
+                            bent[j] -= piece * ((len - pieceLength[j]) / len);
+                        const QVector3D from = (bent[j] - settings.headCentre) / radii;
+                        if (collide && from.lengthSquared() < 1 && from.lengthSquared() > 1e-6f)
+                            bent[j] = settings.headCentre + from.normalized() * radii;
+                    }
                 }
                 points = bent;
             }

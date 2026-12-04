@@ -149,22 +149,26 @@ struct LensStretchEffect {
     QString object;
     int renderOrder = 0;
     int faceIndex = 0;
-    QList<QPointF> moves; // 115, or empty with `problem` set: every feature at its stored intensity
+    // 115, or empty with `problem` set: every feature at its stored intensity. In the face model's own units.
+    QList<QVector3D> moves;
+    // How strongly each of the 115 vertices holds the picture: 0 for a vertex the stretch does not use.
+    // Stored beside each move (3 in every Lens seen); a vertex held with no move pins the picture there.
+    QList<double> control;
     // The same by feature, each at intensity 1, for scripts that set a feature's weight.
     struct Feature {
         QString name;
         double intensity = 1; // as stored
-        QList<QPointF> moves;
+        QList<QVector3D> moves;
     };
     QList<Feature> features;
     // `moves` with these weights in place of the stored intensities, by feature name.
-    QList<QPointF> weighted(const QHash<QString, double> &weights) const
+    QList<QVector3D> weighted(const QHash<QString, double> &weights) const
     {
         if (weights.isEmpty() || moves.isEmpty())
             return moves;
-        QList<QPointF> out(moves.size());
+        QList<QVector3D> out(moves.size());
         for (const Feature &feature : features) {
-            const double weight = weights.value(feature.name, feature.intensity);
+            const float weight = float(weights.value(feature.name, feature.intensity));
             for (qsizetype i = 0; i < out.size() && i < feature.moves.size(); ++i)
                 out[i] += feature.moves[i] * weight;
         }

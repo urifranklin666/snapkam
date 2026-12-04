@@ -210,7 +210,10 @@ GLuint uploadTexture(const QImage &image, int filter, int wrapU, int wrapV, bool
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pixels.width(), pixels.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
                  pixels.constBits());
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    const bool mips = mipmaps || filter == 2;
+    // Smaller copies are made only when the Lens asks for them. Filtering mode 2 (trilinear) without
+    // them is plain linear: a colour table read in tiles (lookup.lsmat, 256 by 16) jumps a tile's
+    // width where blue crosses a step, and a smaller copy picked there speckles every such line.
+    const bool mips = mipmaps;
     if (mips)
         glGenerateMipmap(GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter == 0 ? GL_NEAREST : GL_LINEAR);

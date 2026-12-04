@@ -116,5 +116,26 @@ int main()
     }
     if (!buildHairMeshes({}, settings).isEmpty())
         qFatal("No guides, no wig");
+    // A guide with no bend stiffness settles: the root stays, every piece keeps its rest
+    // length, the chain hangs along gravity, and none of it enters the head.
+    LensHairSettings settled;
+    settled.gravity = {0, -1, 0};
+    settled.bendStiffness = 0;
+    settled.preserveStiffness = 0;
+    settled.headCentre = {0, 0, 0};
+    settled.headRadii = {2, 2, 2};
+    settled.colliderOffset = 0;
+    QList<QList<QVector3D>> chain{{{0, 5, 0}, {4, 5, 0}, {8, 5, 0}, {12, 5, 0}}};
+    settleGuides(chain, settled);
+    if ((chain[0].first() - QVector3D(0, 5, 0)).length() > 1e-5f)
+        qFatal("A settle keeps the root");
+    for (int i = 1; i < chain[0].size(); ++i) {
+        if (std::abs((chain[0][i] - chain[0][i - 1]).length() - 4.0f) > 0.05f)
+            qFatal("A settle keeps each piece's length: %f", (chain[0][i] - chain[0][i - 1]).length());
+        if (!chain[0][i].isNull() && (chain[0][i] - settled.headCentre).length() < 1.99f)
+            qFatal("A settle keeps hair out of the head");
+    }
+    if (chain[0].last().y() >= 4.5f)
+        qFatal("A settled chain hangs along gravity");
     return 0;
 }

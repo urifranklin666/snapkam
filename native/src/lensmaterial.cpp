@@ -10,7 +10,9 @@
 #include "sceneaccess.h"
 #include "scenerecords.h"
 
+#include <QBuffer>
 #include <QDir>
+#include <QImageReader>
 #include <QHash>
 #include <QtEndian>
 #include <algorithm>
@@ -127,12 +129,58 @@ int animatedFrame(const QJsonArray &provider, double time)
                                       field(provider, "isReversed").value("value").toBool(false),
                                       field(provider, "isPingPong").value("value").toBool(false));
     const auto animations = group(provider, "animations");
+    if (frames.isEmpty() && field(provider, "isWebp").value("value").toBool(false)) {
+        // One animated WebP file instead of an atlas. The client (read from its code, see
+        // "Animated WebP textures" in lens-engine.md) plays the file's own frame times
+        // stretched over the track's length; the keys' values are not used when there are two
+        // or fewer. So what is returned here is the place in the track, in thousandths.
+        const double length = keys.empty() ? 0 : keys.back().time;
+        if (length <= 0 || !autoplay)
+            return 0;
+        double place = std::fmod(time, length) / length;
+        if (field(provider, "isPingPong").value("value").toBool(false) && (int(time / length) & 1))
+            place = 1 - place;
+        if (field(provider, "isReversed").value("value").toBool(false))
+            place = 1 - place;
+        return int(std::clamp(place, 0.0, 1.0) * 1000);
+    }
     if (!animations.isEmpty()) {
         const auto sequence = group(animations.at(0).toObject().value("children").toArray(), "frames");
         if (index < sequence.size())
             index = field(sequence.at(index).toObject().value("children").toArray(), "val").value("value").toInt(index);
     }
     return index;
+}
+
+// The pictures an animated WebP file gives a material, as the client makes them (read from its
+// code): each frame laid over the ones before, the whole canvas; red and blue exchanged (the
+// decoder is asked for blue first and the bytes go to a red-first texture as they are); and
+// alpha below half cut to nothing, the rest spread over the full range. `ends` gets the time
+// each frame ends at, in milliseconds from the start (33 each when the file gives none).
+QList<QImage> webpCanvases(QByteArray data, QList<int> &ends)
+{
+    QBuffer buffer(&data);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer, "webp");
+    QList<QImage> decoded;
+    QList<int> delays;
+    for (QImage image = reader.read(); !image.isNull() && decoded.size() < 512; image = reader.read()) {
+        image = image.convertToFormat(QImage::Format_RGBA8888).rgbSwapped();
+        for (int y = 0; y < image.height(); ++y) {
+            uchar *row = image.scanLine(y);
+            for (int x = 0; x < image.width(); ++x) {
+                uchar &alpha = row[4 * x + 3];
+                alpha = alpha < 128 ? 0 : uchar(2 * alpha - 255);
+            }
+        }
+        decoded.append(image);
+        delays.append(reader.nextImageDelay());
+    }
+    const bool timed = std::any_of(delays.begin(), delays.end(), [](int delay) { return delay > 0; });
+    int total = 0;
+    for (int delay : std::as_const(delays))
+        ends.append(total += timed ? std::max(0, delay) : 33);
+    return decoded;
 }
 
 // Picks the frame an animated texture shows at `time` and loads the atlas
@@ -145,6 +193,38 @@ bool resolveAnimatedTexture(const QByteArray &zip, const QJsonArray &provider, d
         error = QStringLiteral("Animated texture %1 %2.").arg(texture.name, reason);
         return false;
     };
+    if (frames.isEmpty() && field(provider, "isWebp").value("value").toBool(false)) {
+        // An animated WebP file: every frame is decoded once and kept, since a frame can only be
+        // reached through the ones before it.
+        const QByteArray name = memberName(filePath(provider));
+        const auto key = [&](int frame) { return name + '#' + QByteArray::number(frame); };
+        LensResolveCache local;
+        LensResolveCache &kept = cache ? *cache : local;
+        if (!kept.textures.contains(key(0))) {
+            QList<int> ends;
+            const QList<QImage> decoded = webpCanvases(archiveMember(zip, name, 64 * 1024 * 1024), ends);
+            if (decoded.isEmpty())
+                return fail("could not be decoded");
+            for (int frame = 0; frame < decoded.size(); ++frame) {
+                GpuTexture stored;
+                stored.image = decoded[frame];
+                kept.textures.insert(key(frame), stored);
+            }
+            QByteArray times;
+            for (int end : ends)
+                times += QByteArray::number(end) + ' ';
+            kept.members.insert(name + "#ends", times);
+        }
+        // The frame whose time in the file holds the place in the track.
+        const QList<QByteArray> ends = kept.members.value(name + "#ends").split(' ');
+        const int count = int(ends.size()) - 1;
+        const double at = animatedFrame(provider, time) / 1000.0 * (count > 0 ? ends[count - 1].toInt() : 0);
+        int index = 0;
+        while (index < count - 1 && at >= ends[index].toInt())
+            ++index;
+        texture.image = kept.textures[key(index)].image;
+        return true;
+    }
     if (frames.isEmpty())
         return fail("has no frames");
     const int index = animatedFrame(provider, time);
@@ -795,8 +875,8 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                 settings.neighborLength = float(number("strandNeighborLengthThreshold", 17.3));
                 settings.cut = float(number("strandCut", 1));
                 const auto stored = field(component, "gravity").value("value").toArray();
-                settings.gravity = assets.hairGravity.value(value(component, "uid"), QVector3D(float(stored.at(0).toDouble(0)), float(stored.at(1).toDouble(-0.7)),
-                                                                                             float(stored.at(2).toDouble(0))));
+                const QVector3D sceneGravity(float(stored.at(0).toDouble(0)), float(stored.at(1).toDouble(-0.7)), float(stored.at(2).toDouble(0)));
+                settings.gravity = assets.hairGravity.value(value(component, "uid"), sceneGravity);
                 // Wind is a second steady force on the hair. How the client weighs it against
                 // gravity is not known: 0.15 is chosen by eye on Lens 56917640886, whose
                 // wind of (1, 100, 9) holds its hair straight up against a gravity of -0.3.
@@ -805,6 +885,20 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                     settings.gravity += QVector3D(float(wind.at(0).toDouble(0)), float(wind.at(1).toDouble(0)), float(wind.at(2).toDouble(0))) * 0.15f;
                 }
                 settings.bendStiffness = float(number("bendStiffness", 1000));
+                settings.stretchStiffness = float(number("stretchStiffness", 0));
+                settings.twistStiffness = float(number("twistStiffness", 0));
+                settings.collapseStiffness = float(number("collapseStiffness", 0));
+                settings.preserveStiffness = float(number("preserveStiffness", 0));
+                settings.damping = float(number("damp", 0));
+                settings.friction = float(number("friction", 0));
+                settings.colliderCollision = field(component, "colliderCollisionEnabled").value("value").toBool(true);
+                settings.colliderStiffness = float(number("colliderCollisionStiffness", 0));
+                settings.colliderFriction = float(number("colliderCollisionFriction", 0));
+                settings.strandCollision = field(component, "strandCollisionEnabled").value("value").toBool(false);
+                settings.strandRadius = float(number("strandCollisionRadius", 0));
+                settings.strandStiffness = float(number("strandCollisionStiffness", 0));
+                settings.strandFriction = float(number("strandCollisionFriction", 0));
+                settings.solverFrameRate = int(number("frameRate", 30));
                 settings.colliderOffset = float(number("colliderCollisionOffset", 0.8));
                 // **Where the wig sits.** A guide curve's points are placed by the objects above the
                 // curve's own object (so by where its group stands in the scene, not by the curve
@@ -911,14 +1005,31 @@ void collectMeshes(const QByteArray &zip, const Assets &assets, const QJsonArray
                                 point = turn.map(point);
                     }
                 }
-                // Hair with no stiffness at all is drawn by its author as straight rays and gets
-                // its whole shape from the simulation, which this engine has not. Drawn from the
-                // rays it is a sea urchin (Lens 59477390881), so it is left out. A minimum
-                // stiffness made 59919690880's hair appear but took its score from 8.06 to 8.36,
-                // so it is not used.
-                if (settings.bendStiffness <= 0)
-                    meshProblem = QStringLiteral("Its shape comes entirely from the hair simulation, which is not supported.");
-                else
+                // Hair whose author leaves the shape to the simulation (no bend stiffness)
+                // settles under gravity; the rest keeps the analytic bend, which fits them
+                // better than the settle does (judged on the 16 hair Lenses).
+                // Hair the author leaves entirely to the simulation (no bend stiffness) is
+                // settled under gravity when the pull points mostly down -- that is the free
+                // hang the client's simulation reaches (59477390881). A strong sideways or
+                // forward pull is wind-like, which a free hang does not model, and those Lenses
+                // are left out as before (59919690880: its hair was a sea urchin drawn from the
+                // rays). Hair with bend stiffness keeps the analytic bend, which fits it better
+                // than the settle (judged on the 16 hair Lenses).
+                bool drawn = true;
+                if (settings.bendStiffness <= 0) {
+                    // The scene's own gravity decides whether this is a free hang; a script
+                    // that turns the pull sideways each frame is not drawn (as before).
+                    const QVector3D pull = sceneGravity;
+                    const bool downwards = std::abs(pull.y()) >= std::abs(pull.x()) && std::abs(pull.y()) >= std::abs(pull.z());
+                    if (downwards) {
+                        settleGuides(curves, settings);
+                        settings.settled = true;
+                    } else {
+                        drawn = false;
+                        meshProblem = QStringLiteral("Its shape comes entirely from the hair simulation, which is not supported.");
+                    }
+                }
+                if (drawn)
                     hairParts = buildHairMeshes(curves, settings);
                 if (hairParts.isEmpty() && meshProblem.isEmpty())
                     meshProblem = QStringLiteral("Its guide curves could not be read.");
@@ -1172,12 +1283,13 @@ void collectStretches(const QJsonArray &objects, QHash<QString, LensStretchEffec
             effect.object = value(object, "name");
             effect.renderOrder = field(component, "renderorder").value("value").toInt(0);
             effect.faceIndex = field(component, "faceIndex").value("value").toInt(0);
-            effect.moves = QList<QPointF>(115);
+            effect.moves = QList<QVector3D>(115);
+            effect.control = QList<double>(115);
             for (const auto &item : group(component, "deformationDataBinary")) {
                 const auto feature = item.toObject().value("children").toArray();
                 const auto points = field(feature, "featurePoints").value("value").toArray();
                 const double intensity = field(feature, "featureIntensity").value("value").toDouble(1);
-                LensStretchEffect::Feature kept{value(feature, "featureName"), intensity, QList<QPointF>(effect.moves.size())};
+                LensStretchEffect::Feature kept{value(feature, "featureName"), intensity, QList<QVector3D>(effect.moves.size())};
                 if (points.size() != effect.moves.size()) {
                     effect.problem = QStringLiteral("A stretch feature has %1 points, not 115.").arg(points.size());
                     break;
@@ -1188,8 +1300,10 @@ void collectStretches(const QJsonArray &objects, QHash<QString, LensStretchEffec
                         effect.problem = QStringLiteral("A stretch feature's points are not in order.");
                         break;
                     }
-                    kept.moves[i] = QPointF(values[1].toDouble(), values[2].toDouble());
-                    effect.moves[i] += kept.moves[i] * intensity;
+                    kept.moves[i] = QVector3D(float(values[1].toDouble()), float(values[2].toDouble()), float(values[3].toDouble()));
+                    effect.moves[i] += kept.moves[i] * float(intensity);
+                    if (values[0].toDouble() > 0)
+                        effect.control[i] = values[0].toDouble();
                 }
                 effect.features.append(kept);
             }
@@ -1213,7 +1327,7 @@ void collectStretches(const QJsonArray &objects, QHash<QString, LensStretchEffec
                 for (int f = 0; f < count && effect.problem.isEmpty(); ++f) {
                     const QString name = next();
                     const int points = next().toInt();
-                    LensStretchEffect::Feature kept{name, intensities.value(name, 1), QList<QPointF>(effect.moves.size())};
+                    LensStretchEffect::Feature kept{name, intensities.value(name, 1), QList<QVector3D>(effect.moves.size())};
                     if (points != effect.moves.size()) {
                         effect.problem = QStringLiteral("A stretch feature has %1 points, not 115.").arg(points);
                         break;
@@ -1224,8 +1338,10 @@ void collectStretches(const QJsonArray &objects, QHash<QString, LensStretchEffec
                             effect.problem = QStringLiteral("A stretch feature's points are not in order.");
                             break;
                         }
-                        kept.moves[i] = QPointF(values[2].toDouble(), values[3].toDouble());
-                        effect.moves[i] += kept.moves[i] * kept.intensity;
+                        kept.moves[i] = QVector3D(values[2].toFloat(), values[3].toFloat(), values[4].toFloat());
+                        effect.moves[i] += kept.moves[i] * float(kept.intensity);
+                        if (values[1].toDouble() > 0)
+                            effect.control[i] = values[1].toDouble();
                     }
                     effect.features.append(kept);
                 }

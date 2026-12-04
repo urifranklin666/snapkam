@@ -1263,28 +1263,18 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                     continue;
                 }
                 if (reason.isEmpty()) {
-                    // Each vertex's move in the picture: the model's units through the fitted pose.
+                    // Each held vertex where it is and where the Lens moves it: the model's units through the fitted pose.
                     const CandideFit &fit = headFits[effect.faceIndex];
-                    QList<QPointF> moves;
                     // The features at the weights scripts gave them, where they gave any.
-                    const QList<QPointF> stored = effect.weighted(scriptStretchWeights(scriptState).value(effect.component));
+                    const QList<QVector3D> stored = effect.weighted(scriptStretchWeights(scriptState).value(effect.component));
+                    QList<StretchHold> held;
                     for (qsizetype i = 0; i < stored.size() && i < fit.vertices.size(); ++i)
-                        moves.append(fit.project(QVector3D(float(stored[i].x()), float(stored[i].y()), 0)) - fit.translation);
-                    static const StretchSettings settings = [] {
-                        StretchSettings tuned;
-                        // For fitting against captures of the original: "sigma,floor,gain".
-                        const QStringList parts = qEnvironmentVariable("SNAPCAM_STRETCH").split(',', Qt::SkipEmptyParts);
-                        if (parts.size() == 3) {
-                            tuned.sigma = parts[0].toDouble();
-                            tuned.floor = parts[1].toDouble();
-                            tuned.gain = parts[2].toDouble();
-                        }
-                        return tuned;
-                    }();
-                    QList<QPointF> shifts;
-                    // The model's eyes are 0.627 units apart (outer and inner corners averaged).
-                    addStretch(shifts, fit.vertices.mid(0, moves.size()), moves, fit.scale * 0.627, frame.size(), settings);
-                    if (runner.warpGrid(stretchVertices(shifts, frame.size(), settings), settings.columns, settings.rows, reason)) {
+                        if (effect.control.value(i) > 0)
+                            held.append({fit.vertices[i], fit.vertices[i] + fit.project(stored[i]) - fit.translation, effect.control[i]});
+                    // Two stretches in a Lens are drawn one after the other, each over the last one's picture.
+                    const StretchGrid grid = stretchGrid(held, fit.scale, frame.size());
+                    const bool drawn = runner.warpGrid(grid.vertices, grid.columns, grid.rows, reason);
+                    if (drawn) {
                         ++out.stretchDrawn;
                         line(QStringLiteral("stretch drawn: order %1 %2").arg(effect.renderOrder).arg(effect.object));
                         continue;
