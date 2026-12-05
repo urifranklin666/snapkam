@@ -32,8 +32,10 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
         $(pkg-config --cflags --libs Qt6Core) -o build/resourcefetch-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/candide_test.cpp src/candide.cpp src/candidefit.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -o build/candide-test
-    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/headregressor_test.cpp src/headregressor.cpp \
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/headregressor_test.cpp src/headregressor.cpp src/candide.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -o build/headregressor-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/ownheadfit_test.cpp src/headregressor.cpp src/candide.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/ownheadfit-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/ownfacefit_test.cpp src/ownfacefit.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -o build/ownfacefit-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/ownmeshv3_test.cpp src/ownmeshv3.cpp \
@@ -99,6 +101,7 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
 candide="$native_dir/../Snap Camera/CoreResources.bundle/Candide/candide3reduce14AU"
 if [[ -f "$candide" ]]; then "$native_dir/build/candide-test" "$candide"; else "$native_dir/build/candide-test"; fi
 "$native_dir/build/headregressor-test"
+"$native_dir/build/ownheadfit-test"
 "$native_dir/build/ownfacefit-test"
 "$native_dir/build/ownmeshv3-test"
 "$native_dir/build/clientlandmarks-test"

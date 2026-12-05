@@ -19,7 +19,8 @@ struct HeadRegressor {
     bool valid = false;
     std::vector<float> basis68, mean68;   // the model's 68 landmark points: [24][68][3] moves, [68][3] at rest
     std::vector<float> basis115, mean115; // the whole Candide model: [24][115][3], [115][3]
-    std::vector<float> w1, b1, w2, b2;    // 139 -> 62 -> 28
+    std::vector<float> w1, b1, w2, b2;    // 139 -> hidden -> 28
+    int hidden = 62;
     std::vector<float> weights;           // how much each landmark counts in placing the head
     float depthOffset = 0.81f;
     std::array<QPointF, 68> frameShape;   // the mean shape, about one unit wide
@@ -27,6 +28,14 @@ struct HeadRegressor {
 
 // False with `error` set when the files are not the ones this reads.
 bool readHeadRegressor(const QByteArray &perspective, const QByteArray &orthographic, HeadRegressor &regressor, QString &error);
+
+struct CandideModel;
+// A head fit of our own in the original's place: TrackingData/OwnHeadFit.bin, written by
+// tools/make_head_fit.py (the layout is in its heading). The same kind of fit, with a network
+// trained here; the model it moves is the open Candide model the bundle carries (`candide`: its
+// 14 animation units with the two EyesClosed as one, then its 11 shape units), and the 68
+// landmarks are places on that model the file lists.
+bool readOwnHeadFit(const QByteArray &data, const CandideModel &candide, HeadRegressor &regressor, QString &error);
 
 // A fitted head. Everything is in the engine's camera space (x right, y up, the camera looking
 // down -z) and the Candide model's own axes (y up) and units.

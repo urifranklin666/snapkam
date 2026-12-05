@@ -1,4 +1,5 @@
 #include "facetracker.h"
+#include "ownlandmarks.h"
 #include "clientlandmarks.h"
 #include "facetrack.h"
 #include "pipehelper.h"
@@ -43,6 +44,7 @@ struct FaceTracker::State {
     bool meshInUse = false;
     int meshExtra = 0;              // numbers the helper sends after each answer's points and score
     int meshModel = 1;              // whose points the helper sends (facetrack.h, meshMap)
+    OwnLandmarkMap ownMap;          // ownlandmarks.h; used when valid
     std::vector<float> lastExtra;   // those of the last answer, iris points already in frame pixels
     std::vector<dlib::rectangle> searchBoxes(const QImage &gray, int searchWidth);
     void takeMesh(MeshTrack &track, const MeshPoints &mesh, bool fresh);
@@ -161,7 +163,9 @@ void FaceTracker::State::takeMesh(MeshTrack &track, const MeshPoints &mesh, bool
 {
     track.mesh = mesh;
     track.extra = lastExtra;
-    auto all = facePointsFromMesh(mesh, meshModel);
+    // Our own map where its file was given (the newer mesh model's points only), else the table.
+    // Not beside the original's landmark stage: what that stage starts from stays as it was.
+    auto all = ownMap.valid && meshModel == 2 && !client.valid ? ownFacePoints(ownMap, mesh) : facePointsFromMesh(mesh, meshModel);
     // With the original's landmark stage the 68 points are its own: it looks at the face where
     // it found it the frame before (a new face where our points have it, three looks to settle),
     // and its points stand when it is as sure as the client asks (0.961). Under that it looks
@@ -692,6 +696,23 @@ QList<QList<float>> FaceTracker::meshExtras() const
                 faces.append(QList<float>(track.extra.begin(), track.extra.end()));
 #endif
     return faces;
+}
+
+bool FaceTracker::useOwnLandmarkMap(const QByteArray &file, QString &error)
+{
+#ifdef SNAPCAM_DLIB
+    if (!state)
+        state = std::make_unique<State>();
+    if (file.isEmpty()) {
+        state->ownMap = {};
+        return true;
+    }
+    return readOwnLandmarkMap(file, state->ownMap, error);
+#else
+    Q_UNUSED(file);
+    error = QStringLiteral("Face tracking is not built in.");
+    return false;
+#endif
 }
 
 bool FaceTracker::useClientLandmarks(const QByteArray &file, QString &error)

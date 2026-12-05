@@ -1,5 +1,7 @@
 // headregressor-check PERSPECTIVE.bin ORTHOGRAPHIC.bin POINTS.json WIDTH HEIGHT [FRAME_SCALE]
+// headregressor-check OWNHEADFIT.bin CANDIDE POINTS.json WIDTH HEIGHT   (our own file: its name ends in OwnHeadFit.bin)
 // Prints the original's head fit for the first face of a --dump-face-points file.
+#include "candide.h"
 #include "headregressor.h"
 #include <QFile>
 #include <QJsonArray>
@@ -15,7 +17,10 @@ int main(int argc, char **argv)
         return 2;
     HeadRegressor regressor;
     QString error;
-    if (!readHeadRegressor(a.readAll(), b.readAll(), regressor, error)) {
+    CandideModel candide;
+    const bool own = QString::fromLocal8Bit(argv[1]).endsWith("OwnHeadFit.bin");
+    if (own ? !(loadCandide(argv[2], candide, error) && readOwnHeadFit(a.readAll(), candide, regressor, error))
+            : !readHeadRegressor(a.readAll(), b.readAll(), regressor, error)) {
         fprintf(stderr, "%s\n", qPrintable(error));
         return 1;
     }
@@ -32,5 +37,8 @@ int main(int argc, char **argv)
     for (float value : head.coefficients)
         printf(" %.3f", value);
     printf("\n");
+    const QList<QVector3D> vertices = head.vertices(regressor);
+    printf("vertices 0 %.4f %.4f %.4f | 10 %.4f %.4f %.4f | 53 %.4f %.4f %.4f\n", vertices[0].x(), vertices[0].y(), vertices[0].z(), vertices[10].x(),
+           vertices[10].y(), vertices[10].z(), vertices[53].x(), vertices[53].y(), vertices[53].z());
     return 0;
 }

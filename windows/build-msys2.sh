@@ -102,6 +102,15 @@ done
 
 mkdir -p "$dist/tools"
 cp tools/*.py "$dist/tools/"
+# The engine's own resources (native/bin/make-own-bundle): the shaders, the
+# Candide model, the face mesh and our own tracking files. Without them an
+# installed app has no resources of its own to draw a Lens with.
+if [ ! -d "$root/runtime/own-bundle/CoreResources.bundle" ]; then
+    echo "No own resources at runtime/own-bundle; run native/bin/make-own-bundle first." >&2
+    exit 1
+fi
+mkdir -p "$dist/runtime"
+cp -r "$root/runtime/own-bundle" "$dist/runtime/"
 windows/fetch-models.sh "$dist/runtime"
 windows/fetch-python.sh "$dist/python"
 cp LICENSE "$dist/LICENSE.txt"

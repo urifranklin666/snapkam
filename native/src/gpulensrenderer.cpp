@@ -264,9 +264,25 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
         QFile perspectiveFile(trackingFile("TrackingData/CandidePespectiveRegressor.bin"));
         QFile orthographicFile(trackingFile("TrackingData/CandideRegressor.bin"));
         QString regressorError;
-        if (qEnvironmentVariable("SNAPCAM_HEAD_FIT") != "own" && perspectiveFile.open(QIODevice::ReadOnly) &&
-            orthographicFile.open(QIODevice::ReadOnly) &&
-            readHeadRegressor(perspectiveFile.readAll(), orthographicFile.readAll(), headRegressor, regressorError)) {
+        // Our own head fit (TrackingData/OwnHeadFit.bin in the chosen bundle, or the file
+        // SNAPCAM_OWN_HEAD_FIT names) stands in where the original's files are not there;
+        // SNAPCAM_HEAD_FIT=ours takes it even beside them.
+        const QString wantedFit = qEnvironmentVariable("SNAPCAM_HEAD_FIT");
+        const char *fitSource = nullptr;
+        if (wantedFit != "own" && wantedFit != "ours" && perspectiveFile.open(QIODevice::ReadOnly) && orthographicFile.open(QIODevice::ReadOnly) &&
+            readHeadRegressor(perspectiveFile.readAll(), orthographicFile.readAll(), headRegressor, regressorError))
+            fitSource = "the original's regressor";
+        if (!fitSource && wantedFit != "own") {
+            QFile ownFit(qEnvironmentVariableIsSet("SNAPCAM_OWN_HEAD_FIT") ? qEnvironmentVariable("SNAPCAM_OWN_HEAD_FIT")
+                                                                           : QDir(options.coreResources).filePath("TrackingData/OwnHeadFit.bin"));
+            if (ownFit.open(QIODevice::ReadOnly) && ownFit.size() < 16 * 1024 * 1024) {
+                if (readOwnHeadFit(ownFit.readAll(), candide, headRegressor, regressorError))
+                    fitSource = "our own network";
+                else
+                    fprintf(stderr, "head fit: %s\n", qPrintable(regressorError));
+            }
+        }
+        if (fitSource) {
             candideToHeadScale = 10.4f;
             candideToHeadOffset = QVector3D(0, 7.5f, 9.0f);
             poseFromRegressor = true;
@@ -285,7 +301,22 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
                 pose.translation = head.translation * candideToHeadScale - pose.rotation.rotatedVector(candideToHeadOffset);
                 return pose;
             });
-            fprintf(stderr, "head fit: the original's regressor\n");
+            fprintf(stderr, "head fit: %s\n", fitSource);
+        }
+        // Our own landmark map (TrackingData/OwnLandmarks.bin in the chosen bundle, or the file
+        // SNAPCAM_OWN_LANDMARKS names): the tracker's face points then come by it and not by the
+        // one-picture table. SNAPCAM_LANDMARK_MAP=table keeps the table.
+        {
+            QFile mapFile(qEnvironmentVariableIsSet("SNAPCAM_OWN_LANDMARKS") ? qEnvironmentVariable("SNAPCAM_OWN_LANDMARKS")
+                                                                            : QDir(options.coreResources).filePath("TrackingData/OwnLandmarks.bin"));
+            QString mapError;
+            QByteArray mapData;
+            if (qEnvironmentVariable("SNAPCAM_LANDMARK_MAP") != "table" && mapFile.open(QIODevice::ReadOnly) && mapFile.size() < 16 * 1024 * 1024)
+                mapData = mapFile.readAll();
+            if (tracker.useOwnLandmarkMap(mapData, mapError) && !mapData.isEmpty())
+                fprintf(stderr, "landmarks: our own map from the mesh\n");
+            else if (!mapError.isEmpty())
+                fprintf(stderr, "landmarks: %s\n", qPrintable(mapError));
         }
         // The original's landmark stage, where its file is: the 68 landmarks are then its own.
         // SNAPCAM_LANDMARKS=own keeps the tracker's.
@@ -629,6 +660,28 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
         }
     }
     out.faces = faces;
+    // SNAPCAM_DUMP_LANDMARKS=FILE: a line a frame, "frame N | the first face's points | the tracker's
+    // 468 raw points | what the tracker said besides", for fitting the point and head tables.
+    static FILE *const dump = qEnvironmentVariableIsSet("SNAPCAM_DUMP_LANDMARKS") ? fopen(qgetenv("SNAPCAM_DUMP_LANDMARKS").constData(), "w") : nullptr;
+    if (dump) {
+        static int dumped = 0;
+        fprintf(dump, "frame %d |", dumped++);
+        if (!faces.isEmpty())
+            for (const QPointF &point : faces[0])
+                fprintf(dump, " %.3f %.3f", point.x(), point.y());
+        fprintf(dump, " |");
+        const auto meshes = tracker.meshPoints();
+        if (!meshes.isEmpty())
+            for (const QPointF &point : meshes[0])
+                fprintf(dump, " %.3f %.3f", point.x(), point.y());
+        fprintf(dump, " |");
+        const auto extras = tracker.meshExtras();
+        if (!extras.isEmpty())
+            for (float value : extras[0])
+                fprintf(dump, " %.5f", double(value));
+        fprintf(dump, "\n");
+        fflush(dump);
+    }
     // Our own basis laid over each face (ownfacefit.h), from the tracker's 468 points and the
     // expression scores it read. A face keeps its place in the list while it is followed.
     ownFits.clear();

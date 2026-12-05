@@ -29,6 +29,9 @@ public:
     // its file (TrackingData/FaceRegressor.bin; clientlandmarks.h). The mesh model still finds
     // and follows the face and gives the expression and the irises. An empty file switches it off.
     bool useClientLandmarks(const QByteArray &file, QString &error);
+    // With the newer mesh model, take the 75 face points by our own map (ownlandmarks.h), given
+    // its file (TrackingData/OwnLandmarks.bin). An empty file switches it off.
+    bool useOwnLandmarkMap(const QByteArray &file, QString &error);
     // Waits up to `waitMs` for the helper. True when it is in use.
     bool landmarkHelperReady(int waitMs = 0);
     // The mesh model's 468 raw points for each face being followed, in frame

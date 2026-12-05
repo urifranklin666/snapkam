@@ -1,5 +1,7 @@
 #include "headregressor.h"
 
+#include "candide.h"
+
 #include <QtEndian>
 #include <cmath>
 #include <complex>
@@ -117,6 +119,97 @@ bool readHeadRegressor(const QByteArray &perspective, const QByteArray &orthogra
     return false;
 }
 
+bool readOwnHeadFit(const QByteArray &data, const CandideModel &candide, HeadRegressor &regressor, QString &error)
+{
+    regressor = {};
+    const auto fail = [&](const char *what) {
+        error = QStringLiteral("Own head fit: %1.").arg(QLatin1String(what));
+        regressor = {};
+        return false;
+    };
+    if (data.size() < 16 || !data.startsWith("SKHF") || qFromLittleEndian<quint32>(data.constData() + 4) != 1)
+        return fail("not a file this reads");
+    const quint32 hidden = qFromLittleEndian<quint32>(data.constData() + 8);
+    if (hidden == 0 || hidden > 4096)
+        return fail("its size is not believable");
+    const qsizetype floats = 1 + 68 * 2 + 68 + 139 * qsizetype(hidden) + hidden + qsizetype(hidden) * 28 + 28;
+    if (data.size() != 12 + floats * 4 + 68 * (3 * 2 + 3 * 4))
+        return fail("its length does not match its size");
+    if (candide.vertices.size() != 115 || candide.animation.size() != 14 || candide.shape.size() != 11)
+        return fail("the Candide model is not the one it was made for");
+    qsizetype at = 12;
+    const auto number = [&] {
+        const float value = qFromLittleEndian<float>(data.constData() + at);
+        at += 4;
+        return value;
+    };
+    regressor.hidden = int(hidden);
+    regressor.depthOffset = number();
+    for (int i = 0; i < 68; ++i) {
+        const float x = number();
+        regressor.frameShape[size_t(i)] = QPointF(x, number());
+    }
+    // The model in the file's axes (y down, z away from the camera): the Candide model's with
+    // y and z turned over. Its 24 moves: 13 animation units (both EyesClosed as one), 11 shape units.
+    std::vector<const CandideUnit *> first(24, nullptr), second(24, nullptr);
+    for (int k = 0; k < 11; ++k)
+        first[size_t(k)] = &candide.animation[k];
+    first[11] = &candide.animation[11], second[11] = &candide.animation[12], first[12] = &candide.animation[13];
+    for (int k = 0; k < 11; ++k)
+        first[size_t(13 + k)] = &candide.shape[k];
+    regressor.mean115.assign(115 * 3, 0.f);
+    regressor.basis115.assign(24 * 115 * 3, 0.f);
+    for (int v = 0; v < 115; ++v) {
+        regressor.mean115[size_t(v * 3)] = candide.vertices[v].x();
+        regressor.mean115[size_t(v * 3 + 1)] = -candide.vertices[v].y();
+        regressor.mean115[size_t(v * 3 + 2)] = -candide.vertices[v].z();
+    }
+    for (int k = 0; k < 24; ++k)
+        for (const CandideUnit *unit : {first[size_t(k)], second[size_t(k)]})
+            if (unit)
+                for (const CandideUnit::Move &move : unit->moves) {
+                    if (move.vertex < 0 || move.vertex >= 115)
+                        return fail("the Candide model is not the one it was made for");
+                    float *into = &regressor.basis115[size_t((k * 115 + move.vertex) * 3)];
+                    into[0] += move.offset.x(), into[1] -= move.offset.y(), into[2] -= move.offset.z();
+                }
+    // The 68 landmarks: each a blend of three of the model's vertices.
+    regressor.mean68.assign(68 * 3, 0.f);
+    regressor.basis68.assign(24 * 68 * 3, 0.f);
+    for (int i = 0; i < 68; ++i) {
+        quint16 vertex[3];
+        float weight[3];
+        for (quint16 &v : vertex) {
+            v = qFromLittleEndian<quint16>(data.constData() + at);
+            at += 2;
+            if (v >= 115)
+                return fail("a landmark is on a vertex the model does not have");
+        }
+        for (float &w : weight)
+            w = number();
+        for (int n = 0; n < 3; ++n)
+            for (int c = 0; c < 3; ++c) {
+                regressor.mean68[size_t(i * 3 + c)] += weight[n] * regressor.mean115[size_t(vertex[n] * 3 + c)];
+                for (int k = 0; k < 24; ++k)
+                    regressor.basis68[size_t((k * 68 + i) * 3 + c)] += weight[n] * regressor.basis115[size_t((k * 115 + vertex[n]) * 3 + c)];
+            }
+    }
+    const auto take = [&](std::vector<float> &into, size_t count) {
+        into.resize(count);
+        for (float &value : into) {
+            value = number();
+            if (!std::isfinite(value))
+                return false;
+        }
+        return true;
+    };
+    if (!take(regressor.weights, 68) || !take(regressor.w1, 139 * size_t(hidden)) || !take(regressor.b1, hidden) ||
+        !take(regressor.w2, size_t(hidden) * 28) || !take(regressor.b2, 28))
+        return fail("a number in it is not finite");
+    regressor.valid = true;
+    return true;
+}
+
 RegressedHead regressHead(const HeadRegressor &regressor, const QList<QPointF> &landmarks, QSize frame, double frameScale)
 {
     RegressedHead head;
@@ -155,18 +248,19 @@ RegressedHead regressHead(const HeadRegressor &regressor, const QList<QPointF> &
     input[136] = 1 / localFocal;
     input[137] = std::atan2(localCentre.real(), localFocal);
     input[138] = std::atan2(localCentre.imag(), localFocal);
-    // The network: one hidden layer of 62, ELU.
-    std::array<double, 62> hidden;
-    for (int j = 0; j < 62; ++j) {
+    // The network: one hidden layer (62 in the original's), ELU.
+    const int wide = regressor.hidden;
+    std::vector<double> hidden(size_t(wide), 0.0);
+    for (int j = 0; j < wide; ++j) {
         double sum = regressor.b1[size_t(j)];
         for (int i = 0; i < 139; ++i)
-            sum += input[size_t(i)] * regressor.w1[size_t(i * 62 + j)];
+            sum += input[size_t(i)] * regressor.w1[size_t(i * wide + j)];
         hidden[size_t(j)] = sum > 0 ? sum : std::exp(sum) - 1;
     }
     std::array<double, 28> out;
     for (int j = 0; j < 28; ++j) {
         double sum = regressor.b2[size_t(j)];
-        for (int i = 0; i < 62; ++i)
+        for (int i = 0; i < wide; ++i)
             sum += hidden[size_t(i)] * regressor.w2[size_t(i * 28 + j)];
         out[size_t(j)] = sum;
     }

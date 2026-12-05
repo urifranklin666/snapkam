@@ -95,6 +95,14 @@ jobs:
                             'python\python.exe', 'tools\fetch_snap_resources.py', 'Uninstall.exe') {
             if (-not (Test-Path "$installed\$file")) { throw "missing after install: $file" }
           }
+          # The engine's own resources must ship: shaders, Candide, the face
+          # mesh and our tracking files (not the original client's).
+          $bundle = "$installed\runtime\own-bundle\CoreResources.bundle"
+          foreach ($file in 'scenarium\std.glsl', 'Candide\candide3reduce14AU',
+                            'TrackingData\Mesh_V3\OwnFaceMesh.bin', 'TrackingData\OwnHeadFit.bin',
+                            'TrackingData\OwnLandmarks.bin') {
+            if (-not (Test-Path "$bundle\$file")) { throw "missing in the own resources: $file" }
+          }
           if (-not (Test-Path 'Registry::HKEY_CLASSES_ROOT\CLSID\{6B2A47B0-5C1E-4F43-9C38-2D7E1A9B5E10}\InprocServer32')) {
             throw 'the camera is not registered'
           }
