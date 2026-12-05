@@ -934,8 +934,12 @@ ApplicationWindow {
                             Keys.onEscapePressed: { text = ""; focus = false; if (window.discovering) backend.discover.top() }
                             // Enter wears the first Lens found, or searches Jaku's archive; Down goes into the results.
                             Keys.onReturnPressed: {
-                                if (window.discovering) backend.discover.search(text)
-                                else if (window.searching && window.shownLenses.length > 0) window.wear(window.shownLenses[0])
+                                if (window.discovering) {
+                                    if (text.trim().length > 0) backend.discover.search(text)
+                                    else backend.discover.top()
+                                } else if (window.searching && window.shownLenses.length > 0) {
+                                    window.wear(window.shownLenses[0])
+                                }
                             }
                             Keys.onDownPressed: {
                                 if (window.discovering && discoverGrid.count > 0) discoverGrid.forceActiveFocus()
@@ -1227,7 +1231,7 @@ ApplicationWindow {
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.Wrap
                             color: window.quiet
-                            text: qsTr("No Lenses here yet. Import one from the ⋮ menu on the picture.")
+                            text: qsTr("No Lenses here yet. Find one in Discover, or import one from the ⋮ menu on the picture.")
                         }
                         Label {
                             visible: backend.lenses.length > 0 && window.favoriteLenses.length === 0
@@ -1917,6 +1921,8 @@ ApplicationWindow {
         shuffle()
         if (startTab !== "")
             window.tab = startTab
+        else if (backend.lenses.length === 0)
+            window.tab = "discover"
         if (window.tab === "discover" && !window.discoverStarted) {
             window.discoverStarted = true
             backend.discover.loadCategories()
