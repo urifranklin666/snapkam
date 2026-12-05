@@ -1,6 +1,8 @@
 #pragma once
 
 #include "baldhead.h"
+#include "ownfacefit.h"
+#include "headpose.h"
 #include "headregressor.h"
 #include "dnnmodel.h"
 #include "densefacemesh.h"
@@ -128,6 +130,9 @@ public:
 private:
     bool guarded(const std::function<bool(QString &)> &call, QString &error);
     bool prepare(double time, QString &error);
+    // The tracked face as the face mesh's fit: our own basis's fit (ownFits) when
+    // the mesh is ours, else the original's network on its 68 landmarks.
+    FaceMeshFit faceMeshFitFor(int index, const FacePoints &points, QSize frame, double focal) const;
 
     QByteArray archive;
     // The Lens's bald-head model, read when first wanted; `baldModelProblem` says why it cannot be run.
@@ -174,6 +179,25 @@ private:
     EyeballCentres eyeballs;
     HeadRegressor headRegressor;
     bool poseFromRegressor = false; // the original's head fit gives the poses
+    // Our own face basis (ownfacefit.h), where the bundle has it: each tracked face fitted with it
+    // once a frame. It gives the head's pose when the original's fit is not there.
+    OwnFaceBasis ownBasis;
+    bool poseFromBasis = false;
+    QList<OwnFaceState> ownStates;
+    QList<OwnFaceFit> ownFits;
+    // Each Candide vertex on the basis's face: three of its points and their weights, and what is left
+    // to the vertex from there (basis space). Made when both are loaded; with it a fitted face gives
+    // the Candide model's vertices for that person and expression (`basisCandide`, a list a face,
+    // in the model's own units, empty for a face without a fit).
+    struct BasisPlace {
+        std::array<int, 3> points{};
+        std::array<float, 3> weights{};
+        QVector3D rest;
+    };
+    QList<BasisPlace> candideOnBasis;
+    QList<QList<QVector3D>> basisCandide;
+    // The frame's poses by a face's first point, for the pose source (it is asked by the points).
+    std::shared_ptr<QList<std::pair<QPointF, HeadPose>>> basisPoses = std::make_shared<QList<std::pair<QPointF, HeadPose>>>();
     DenseFaceMesh denseFace; // our own tracked mesh's layout, when the original's files are absent
     QList<CandideFit> headFits; // last frame's, by face
     LensDrawList base;  // as resolved from the archive

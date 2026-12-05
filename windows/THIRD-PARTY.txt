@@ -90,6 +90,14 @@ selfie segmentation, multi-class selfie segmentation)
     https://github.com/google-ai-edge/mediapipe
     https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape
 
+MediaPipe canonical face model and ICT-FaceKit's expression and identity
+shapes (in the own resources bundle's TrackingData/Mesh_V3/OwnFaceMesh.bin)
+    The canonical 468-point face is Google LLC's, Apache License 2.0.
+    The expression and identity shapes derived from it are from ICT-FaceKit,
+    Copyright (c) 2020 USC Institute for Creative Technologies, MIT License.
+    https://github.com/google-ai-edge/mediapipe
+    https://github.com/ICT-VGL/ICT-FaceKit
+
 Bricolage Grotesque (the interface typeface)
     The Bricolage Grotesque Project Authors. SIL Open Font License 1.1.
     https://github.com/ateliertriay/bricolage

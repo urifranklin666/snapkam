@@ -28,6 +28,9 @@ struct FaceMeshModel {
     std::vector<int> repeats;         // texture vertex vertexCount + i is position vertex repeats[i]
     std::vector<quint16> corners;     // 3 per triangle, indices of texture vertices
     std::vector<QVector2D> coordinates; // per texture vertex, v counted from the bottom
+    // True for our own mesh (ownmeshv3.h): its shapes are fitted with
+    // fitOwnFace, not the client's network, and `average` and `matrix` are empty.
+    bool own = false;
     // Triangles come in parts, in this order; partEnds[i] is the triangle after part i's last.
     enum Part { Face, LeftEyePatch, LeftEyeCorner, RightEyePatch, RightEyeCorner, MouthPatch, PartCount };
     std::array<int, PartCount> partEnds{};

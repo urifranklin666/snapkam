@@ -1396,7 +1396,9 @@ int main(int argc, char **argv)
         options.facePatchesPath = lensFacePatchesPath(parser.value("lens-archive"));
         options.faceModel = parser.value("face-model");
         // SNAPCAM_FACE_MESH_TRACKER=1 follows the face with the face mesh model here too, as the live app does.
-        if (qEnvironmentVariableIntValue("SNAPCAM_FACE_MESH_TRACKER") && !options.faceModel.isEmpty()) {
+        // Our own Mesh_V3 is fitted from those 468 points, so a still needs the helper as well.
+        const bool ownFaceMesh = QFile::exists(QDir(options.coreResources).filePath("TrackingData/Mesh_V3/OwnFaceMesh.bin"));
+        if ((qEnvironmentVariableIntValue("SNAPCAM_FACE_MESH_TRACKER") || ownFaceMesh) && !options.faceModel.isEmpty()) {
             // Looked for where the live app looks, and from the working directory
             // (a copy of the program run from elsewhere in the workspace finds it that way).
             QString landmarkPython = Paths::helperPython("face-landmarks");
@@ -1567,7 +1569,9 @@ int main(int argc, char **argv)
         }
         if (!options.faceModel.isEmpty() && !QFile::exists(options.faceModel))
             options.faceModel.clear();
-        if (qEnvironmentVariableIntValue("SNAPCAM_FACE_MESH_TRACKER") && !options.faceModel.isEmpty()) {
+        // Our own Mesh_V3 is fitted from the 468 points the face mesh helper follows.
+        const bool ownFaceMesh = QFile::exists(QDir(options.coreResources).filePath("TrackingData/Mesh_V3/OwnFaceMesh.bin"));
+        if ((qEnvironmentVariableIntValue("SNAPCAM_FACE_MESH_TRACKER") || ownFaceMesh) && !options.faceModel.isEmpty()) {
             const QDir bin(QCoreApplication::applicationDirPath());
             const QString landmarkPython = bin.filePath("../../runtime/face-landmarks/venv/bin/python");
             const QString landmarkTool = bin.filePath("../../tools/face_landmarks.py");

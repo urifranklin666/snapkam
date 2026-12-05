@@ -16,6 +16,8 @@ struct HeadPose {
 };
 
 std::optional<HeadPose> estimateHeadPose(const FacePoints &face, QSize frame);
+// The pose from four landmarks alone, whatever source is set.
+std::optional<HeadPose> fourPointHeadPose(const FacePoints &face, QSize frame);
 // Another way to the pose, asked first by estimateHeadPose when set: the original's own head fit,
 // where its files are there (headregressor.h). An empty answer falls back to the four points.
 void setHeadPoseSource(std::function<std::optional<HeadPose>(const FacePoints &, QSize)> source);

@@ -13,6 +13,7 @@
 #include "ownexpressions.h"
 #include "headpose.h"
 #include "headregressor.h"
+#include "ownmeshv3.h"
 #include "trackedfacemesh.h"
 
 #include "lensarchive.h"
@@ -49,6 +50,23 @@ const float deviceFieldOfView = 52.1136f;
 // two sets of axes differ by about 2 degrees, which is left out.
 // With the original's own head fit (headregressor.h) they are the client's: 10.4, and the head's
 // middle 7.5 below and 9 behind the model's origin.
+// Where a head is in our face basis's frame (ownfacefit.h): how much nearer a head is than the
+// basis's size says, the head's middle (centimetres) and the head's directions (degrees, as
+// QQuaternion::fromEulerAngles takes them). FITTED to the original's own head fit on the same faces
+// (176 faces from local recordings and four stills, 34 to 122 cm away: tools/head_basis_frame.py;
+// left over 0.3 cm sideways, 1.8 cm in depth, about a degree a direction). Constants of the two
+// models' frames, not of a face. SNAPCAM_BASIS_FRAME="scale,x,y,z,rx,ry,rz" overrides, for fitting.
+const std::array<double, 7> &basisFrame()
+{
+    static const std::array<double, 7> placing = [] {
+        std::array<double, 7> values{0.8962, -0.235, -7.933, -4.463, -7.844, 1.917, 0.819};
+        const QStringList parts = qEnvironmentVariable("SNAPCAM_BASIS_FRAME").split(',', Qt::SkipEmptyParts);
+        for (qsizetype i = 0; i < parts.size() && i < 7; ++i)
+            values[size_t(i)] = parts[i].toDouble();
+        return values;
+    }();
+    return placing;
+}
 float candideToHeadScale = 9.885f;
 QVector3D candideToHeadOffset(0, 7.537f, 9.293f);
 // An eyeball's radius and an iris's, in centimetres: the eyeball's from where the client's own
@@ -156,33 +174,70 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
         // The original's face model gives the head's rotation for 3D objects. Without it four landmarks do.
         QString candideError;
         loadCandide(QDir(options.coreResources).filePath("Candide/candide3reduce14AU"), candide, candideError);
-        // The original's face mesh, for Lenses that draw on the tracked face.
-        // SNAPCAM_FACE_STANDIN=1 keeps the stand-in built from the tracked points, for comparing the two.
+        // The face mesh, for Lenses that draw on the tracked face. Our own
+        // (TrackingData/Mesh_V3/OwnFaceMesh.bin, ownmeshv3.h) is used when the
+        // chosen bundle has it; otherwise the original's model and fitter,
+        // looked for in the chosen bundle and then in a local Snap Camera
+        // bundle. SNAPCAM_FACE_STANDIN=1 keeps the stand-in built from the
+        // tracked points, for comparing the two.
         QString faceMeshError;
-        // The expression engine (the model, its fitter and the eyeballs) is the original's face
-        // mesh data. The no-Snap bundle carries the shaders but not TrackingData/Mesh_V3, so the
-        // model is looked for in the chosen bundle first and then in the local Snap Camera
-        // bundle, which the live app has on this machine. A shipping no-Snap build needs an
-        // independent basis; locally this is what makes expressions drive the drawn face.
+        ownBasis = {};
+        poseFromBasis = false;
+        ownStates.clear();
+        ownFits.clear();
+        basisPoses->clear();
+        eyeballs = {};
+        const bool standIn = qEnvironmentVariableIntValue("SNAPCAM_FACE_STANDIN");
         QString faceBundle = options.coreResources;
-        if (!QFile::exists(QDir(faceBundle).filePath("TrackingData/Mesh_V3/FaceMeshModel.bin"))) {
-            const QStringList candidates{Paths::installRoot() + "/Snap Camera/CoreResources.bundle",
-                                         Paths::bundledRuntime() + "/app/CoreResources.bundle",
-                                         Paths::userRuntime() + "/app/CoreResources.bundle"};
-            for (const QString &candidate : candidates)
-                if (QFile::exists(QDir(candidate).filePath("TrackingData/Mesh_V3/FaceMeshModel.bin"))) {
-                    faceBundle = candidate;
-                    break;
+        bool faceLoaded = false;
+        if (!standIn) {
+            QFile ownFile(QDir(options.coreResources).filePath("TrackingData/Mesh_V3/OwnFaceMesh.bin"));
+            if (ownFile.open(QIODevice::ReadOnly) && ownFile.size() < 64 * 1024 * 1024) {
+                QString ownError;
+                if (readOwnFaceMesh(ownFile.readAll(), faceMeshModel, ownBasis, eyeballs, ownError)) {
+                    faceLoaded = true;
+                    fprintf(stderr, "face mesh model: our own %s\n", qPrintable(QDir::cleanPath(ownFile.fileName())));
+                } else {
+                    fprintf(stderr, "face mesh model: %s\n", qPrintable(ownError));
                 }
+            }
         }
-        const bool faceLoaded = !qEnvironmentVariableIntValue("SNAPCAM_FACE_STANDIN") &&
-                                loadFaceMesh(faceBundle, faceMeshModel, faceFitter, faceMeshError);
-        if (faceLoaded)
-            fprintf(stderr, "face mesh model: %s\n", qPrintable(QDir::cleanPath(faceBundle)));
+        if (!standIn && !faceLoaded) {
+            // SNAPCAM_ORIGINAL_FILES=0 keeps to the chosen bundle: what a machine without the original has.
+            if (qEnvironmentVariable("SNAPCAM_ORIGINAL_FILES", "1") != "0" &&
+                !QFile::exists(QDir(faceBundle).filePath("TrackingData/Mesh_V3/FaceMeshModel.bin"))) {
+                const QStringList candidates{Paths::installRoot() + "/Snap Camera/CoreResources.bundle",
+                                             Paths::bundledRuntime() + "/app/CoreResources.bundle",
+                                             Paths::userRuntime() + "/app/CoreResources.bundle"};
+                for (const QString &candidate : candidates)
+                    if (QFile::exists(QDir(candidate).filePath("TrackingData/Mesh_V3/FaceMeshModel.bin"))) {
+                        faceBundle = candidate;
+                        break;
+                    }
+            }
+            faceLoaded = loadFaceMesh(faceBundle, faceMeshModel, faceFitter, faceMeshError);
+            if (faceLoaded)
+                fprintf(stderr, "face mesh model: %s\n", qPrintable(QDir::cleanPath(faceBundle)));
+        }
         if (!faceLoaded) {
             faceMeshModel = {};
             faceFitter = {};
         }
+        // The head and landmark networks beside the face mesh: the chosen bundle
+        // first, then a local Snap Camera bundle, as the mesh itself was. They
+        // are independent of it, so our own mesh keeps the original's where it is.
+        const auto trackingFile = [&](const QString &name) {
+            const QString listed = QDir(options.coreResources).filePath(name);
+            if (QFile::exists(listed) || qEnvironmentVariable("SNAPCAM_ORIGINAL_FILES", "1") == "0")
+                return listed;
+            const QStringList candidates{Paths::installRoot() + "/Snap Camera/CoreResources.bundle",
+                                         Paths::bundledRuntime() + "/app/CoreResources.bundle",
+                                         Paths::userRuntime() + "/app/CoreResources.bundle"};
+            for (const QString &candidate : candidates)
+                if (QFile::exists(QDir(candidate).filePath(name)))
+                    return QDir(candidate).filePath(name);
+            return listed;
+        };
         // Without those files: the mesh our own tracker follows, when the bundle folder has its layout
         // (densefacemesh.h). It is used only while that tracker is the one following the face.
         denseFace = {};
@@ -206,8 +261,8 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
         candideToHeadScale = 9.885f;
         candideToHeadOffset = QVector3D(0, 7.537f, 9.293f);
         headRegressor = {};
-        QFile perspectiveFile(QDir(faceBundle).filePath("TrackingData/CandidePespectiveRegressor.bin"));
-        QFile orthographicFile(QDir(faceBundle).filePath("TrackingData/CandideRegressor.bin"));
+        QFile perspectiveFile(trackingFile("TrackingData/CandidePespectiveRegressor.bin"));
+        QFile orthographicFile(trackingFile("TrackingData/CandideRegressor.bin"));
         QString regressorError;
         if (qEnvironmentVariable("SNAPCAM_HEAD_FIT") != "own" && perspectiveFile.open(QIODevice::ReadOnly) &&
             orthographicFile.open(QIODevice::ReadOnly) &&
@@ -235,7 +290,7 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
         // The original's landmark stage, where its file is: the 68 landmarks are then its own.
         // SNAPCAM_LANDMARKS=own keeps the tracker's.
         {
-            QFile landmarkFile(QDir(faceBundle).filePath("TrackingData/FaceRegressor.bin"));
+            QFile landmarkFile(trackingFile("TrackingData/FaceRegressor.bin"));
             QString landmarkError;
             QByteArray landmarkData;
             if (qEnvironmentVariable("SNAPCAM_LANDMARKS") != "own" && landmarkFile.open(QIODevice::ReadOnly))
@@ -245,9 +300,84 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
             else if (!landmarkError.isEmpty())
                 fprintf(stderr, "landmarks: %s\n", qPrintable(landmarkError));
         }
-        eyeballs = {};
+        // Our own face basis: our own mesh's (above), or `FaceMesh/face_basis.bin`
+        // in the chosen bundle (`SNAPCAM_FACE_BASIS` names another file).
+        // SNAPCAM_HEAD_FIT=basis takes the head's pose from it.
+        poseFromBasis = false;
+        ownStates.clear();
+        ownFits.clear();
+        basisPoses->clear();
+        {
+            if (ownBasis.isEmpty() || qEnvironmentVariableIsSet("SNAPCAM_FACE_BASIS")) {
+                QFile basisFile(qEnvironmentVariableIsSet("SNAPCAM_FACE_BASIS") ? qEnvironmentVariable("SNAPCAM_FACE_BASIS")
+                                                                                : QDir(options.coreResources).filePath("FaceMesh/face_basis.bin"));
+                QString basisError;
+                if (basisFile.open(QIODevice::ReadOnly) && basisFile.size() < 64 * 1024 * 1024 &&
+                    !readOwnFaceBasis(basisFile.readAll(), ownBasis, basisError))
+                    fprintf(stderr, "face basis: %s\n", qPrintable(basisError));
+            }
+            const QString wanted = qEnvironmentVariable("SNAPCAM_HEAD_FIT");
+            if (!ownBasis.isEmpty() && wanted == "basis") {
+                poseFromBasis = true;
+                poseFromRegressor = false;
+                // The pose is laid on the original's head (see the frame below), so the model's
+                // scale and offset to head space are the client's, as with its own fit.
+                candideToHeadScale = 10.4f;
+                candideToHeadOffset = QVector3D(0, 7.5f, 9.0f);
+                const auto poses = basisPoses;
+                setHeadPoseSource([poses](const FacePoints &face, QSize) -> std::optional<HeadPose> {
+                    for (const auto &known : std::as_const(*poses))
+                        if (known.first == face[0])
+                            return known.second;
+                    if (qEnvironmentVariableIsSet("SNAPCAM_HEAD_COMPARE"))
+                        fprintf(stderr, "headcmp miss: %d poses, asked %.3f %.3f, have %.3f %.3f\n", int(poses->size()), face[0].x(), face[0].y(),
+                                poses->isEmpty() ? 0.0 : poses->first().first.x(), poses->isEmpty() ? 0.0 : poses->first().first.y());
+                    return std::nullopt;
+                });
+                fprintf(stderr, "head fit: our own face basis\n");
+            }
+            // The Candide model's vertices on the basis's face, for the points of a fitted face.
+            candideOnBasis.clear();
+            if (poseFromBasis && !candide.isEmpty()) {
+                const std::array<double, 7> &placing = basisFrame();
+                const QQuaternion frameTurn = QQuaternion::fromEulerAngles(float(placing[4]), float(placing[5]), float(placing[6]));
+                const QVector3D middle{float(placing[1]), float(placing[2]), float(placing[3])};
+                const auto mean = [&](int point) {
+                    return QVector3D(ownBasis.mean[size_t(point) * 3], ownBasis.mean[size_t(point) * 3 + 1], ownBasis.mean[size_t(point) * 3 + 2]);
+                };
+                for (const QVector3D &vertex : std::as_const(candide.vertices)) {
+                    // Head space to the basis's: see basisCandide below for the way back.
+                    const QVector3D inHead = vertex * candideToHeadScale + candideToHeadOffset;
+                    const QVector3D inBasis = (frameTurn.rotatedVector(inHead) + middle) / float(placing[0]);
+                    std::array<std::pair<float, int>, 3> nearest{{{1e30f, 0}, {1e30f, 0}, {1e30f, 0}}};
+                    for (int point = 0; point < ownBasis.points; ++point) {
+                        const float distance = (mean(point) - inBasis).lengthSquared();
+                        if (distance < nearest[2].first) {
+                            nearest[2] = {distance, point};
+                            std::sort(nearest.begin(), nearest.end());
+                        }
+                    }
+                    BasisPlace place;
+                    float total = 0;
+                    for (int k = 0; k < 3; ++k) {
+                        place.points[size_t(k)] = nearest[size_t(k)].second;
+                        place.weights[size_t(k)] = 1.f / (std::sqrt(nearest[size_t(k)].first) + 0.05f);
+                        total += place.weights[size_t(k)];
+                    }
+                    QVector3D at;
+                    for (int k = 0; k < 3; ++k) {
+                        place.weights[size_t(k)] /= total;
+                        at += mean(place.points[size_t(k)]) * place.weights[size_t(k)];
+                    }
+                    place.rest = inBasis - at;
+                    candideOnBasis.append(place);
+                }
+            }
+        }
+        // The original's eyeball middles, where its face mesh is the one in use;
+        // our own mesh brings its own.
         QFile eyeballFile(QDir(faceBundle).filePath("TrackingData/Mesh_V3/EyeballsFitter.bin"));
-        if (!faceMeshModel.isEmpty() && eyeballFile.open(QIODevice::ReadOnly))
+        if (!faceMeshModel.isEmpty() && !faceMeshModel.own && eyeballFile.open(QIODevice::ReadOnly))
             readEyeballCentres(eyeballFile.readAll(), eyeballs, faceMeshError);
         headFits.clear();
         if (!options.landmarkProgram.isEmpty())
@@ -436,6 +566,16 @@ bool GpuLensRenderer::prepare(double time, QString &error)
     return true;
 }
 
+FaceMeshFit GpuLensRenderer::faceMeshFitFor(int index, const FacePoints &points, QSize frame, double focal) const
+{
+    if (faceMeshModel.own) {
+        if (index >= 0 && index < ownFits.size() && ownFits[index].valid)
+            return ownFaceMeshFit(faceMeshModel, ownFits[index]);
+        return FaceMeshFit();
+    }
+    return fitFaceMesh(faceMeshModel, faceFitter, QList<QPointF>(points.begin(), points.begin() + 68), frame, focal);
+}
+
 QStringList GpuLensRenderer::maskKinds() const
 {
     QStringList kinds;
@@ -489,6 +629,131 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
         }
     }
     out.faces = faces;
+    // Our own basis laid over each face (ownfacefit.h), from the tracker's 468 points and the
+    // expression scores it read. A face keeps its place in the list while it is followed.
+    ownFits.clear();
+    basisPoses->clear();
+    basisCandide.clear();
+    if (!ownBasis.isEmpty() && trackFaces && !faces.isEmpty()) {
+        const QList<QList<QPointF>> dense = tracker.meshPoints();
+        const QList<QList<float>> read = tracker.meshExtras();
+        if (dense.size() == faces.size()) {
+            ownStates.resize(faces.size());
+            const double focal = 0.5 * frame.width() / std::tan(qDegreesToRadians(41.0));
+            const std::array<double, 7> &placing = basisFrame();
+            static const bool compare = qEnvironmentVariableIntValue("SNAPCAM_HEAD_COMPARE");
+            for (qsizetype i = 0; i < faces.size(); ++i) {
+                const std::vector<float> scores = i < read.size() ? ownExpressionWeights(ownBasis.expressionNames, read[i]) : std::vector<float>();
+                // A single picture is fitted afresh; a camera's face is carried from frame to frame.
+                const OwnFaceFit fit = fitOwnFace(ownBasis, dense[i], frame.size(), focal, scores, options.modelsMayLag ? &ownStates[i] : nullptr);
+                ownFits.append(fit);
+                if (!fit.valid)
+                    continue;
+                float values[9];
+                for (int k = 0; k < 9; ++k)
+                    values[k] = float(fit.rotation[size_t(k)]);
+                const QQuaternion turn = QQuaternion::fromRotationMatrix(QMatrix3x3(values));
+                const QQuaternion frameTurn = QQuaternion::fromEulerAngles(float(placing[4]), float(placing[5]), float(placing[6]));
+                HeadPose pose{{frame.width() * .5, frame.height() * .5}, focal, turn * frameTurn, {}};
+                pose.translation = QVector3D(float(fit.translation[0]), float(fit.translation[1]), float(fit.translation[2])) * float(placing[0]) +
+                                   turn.rotatedVector(QVector3D(float(placing[1]), float(placing[2]), float(placing[3])));
+                basisPoses->append({faces[i][0], pose});
+                // The Candide model for this face: each vertex goes with its place on the fitted
+                // basis, then from the basis's space to the head's and the model's own units.
+                if (!candideOnBasis.isEmpty()) {
+                    QList<QVector3D> vertices;
+                    vertices.reserve(candideOnBasis.size());
+                    const QQuaternion back = frameTurn.conjugated();
+                    const QVector3D middle{float(placing[1]), float(placing[2]), float(placing[3])};
+                    for (const BasisPlace &place : std::as_const(candideOnBasis)) {
+                        QVector3D at = place.rest;
+                        for (int k = 0; k < 3; ++k)
+                            at += fit.model[size_t(place.points[size_t(k)])] * place.weights[size_t(k)];
+                        const QVector3D inHead = back.rotatedVector(at * float(placing[0]) - middle);
+                        vertices.append((inHead - candideToHeadOffset) / candideToHeadScale);
+                    }
+                    while (basisCandide.size() <= i)
+                        basisCandide.append(QList<QVector3D>());
+                    basisCandide[i] = vertices;
+                    if (compare) {
+                        QVector3D mean;
+                        float worst = 0, total = 0;
+                        int which = 0;
+                        for (qsizetype v = 0; v < vertices.size(); ++v) {
+                            const QVector3D moved = (vertices[v] - candide.vertices[v]) * candideToHeadScale;
+                            mean += moved / float(vertices.size());
+                            total += moved.lengthSquared();
+                            if (moved.length() > worst)
+                                worst = moved.length(), which = int(v);
+                        }
+                        if (headRegressor.valid) {
+                            const RegressedHead head = regressHead(headRegressor, QList<QPointF>(faces[i].begin(), faces[i].begin() + 68), frame.size(), 1.0);
+                            if (head.valid) {
+                                const QList<QVector3D> theirs = head.vertices(headRegressor);
+                                float apart = 0, theirMove = 0, along = 0;
+                                QVector3D offset;
+                                for (qsizetype v = 0; v < vertices.size() && v < theirs.size(); ++v) {
+                                    const QVector3D a = (vertices[v] - candide.vertices[v]) * candideToHeadScale, b = (theirs[v] - candide.vertices[v]) * candideToHeadScale;
+                                    apart += (a - b).lengthSquared();
+                                    theirMove += b.lengthSquared();
+                                    along += QVector3D::dotProduct(a, b);
+                                    offset += (a - b) / float(vertices.size());
+                                }
+                                fprintf(stderr, "headcmp candide vs original: theirs moved rms %.2f cm, ours minus theirs rms %.2f (mean %.2f %.2f %.2f), ours along theirs %.2f\n",
+                                        std::sqrt(theirMove / float(vertices.size())), std::sqrt(apart / float(vertices.size())), offset.x(), offset.y(), offset.z(),
+                                        theirMove > 0 ? along / theirMove : 0.f);
+                                if (qEnvironmentVariableIsSet("SNAPCAM_HEAD_COMPARE_POINTS"))
+                                    for (qsizetype v = 0; v < vertices.size() && v < theirs.size(); ++v)
+                                        fprintf(stderr, "headcmp vertex %d rest %.3f %.3f %.3f ours %.3f %.3f %.3f theirs %.3f %.3f %.3f\n", int(v),
+                                                candide.vertices[v].x(), candide.vertices[v].y(), candide.vertices[v].z(), vertices[v].x(), vertices[v].y(),
+                                                vertices[v].z(), theirs[v].x(), theirs[v].y(), theirs[v].z());
+                            }
+                        }
+                        fprintf(stderr, "headcmp candide: moved rms %.2f cm, mean %.2f %.2f %.2f, worst %.2f at vertex %d\n",
+                                std::sqrt(total / float(vertices.size())), mean.x(), mean.y(), mean.z(), worst, which);
+                    }
+                }
+                if (compare) {
+                    // SNAPCAM_HEAD_COMPARE=1: the basis's raw fit beside the original's head, for fitting the frame.
+                    fprintf(stderr, "headcmp basis %.4f %.4f %.4f", fit.translation[0], fit.translation[1], fit.translation[2]);
+                    for (double value : fit.rotation)
+                        fprintf(stderr, " %.5f", value);
+                    fprintf(stderr, " residual %.3f", fit.residual);
+                    if (headRegressor.valid) {
+                        const RegressedHead head = regressHead(headRegressor, QList<QPointF>(faces[i].begin(), faces[i].begin() + 68), frame.size(), 1.0);
+                        if (head.valid) {
+                            float r[9];
+                            for (int row = 0; row < 3; ++row)
+                                for (int column = 0; column < 3; ++column)
+                                    r[row * 3 + column] = float(head.rotation[row][column]);
+                            const QQuaternion q = QQuaternion::fromRotationMatrix(QMatrix3x3(r));
+                            const QVector3D middle = head.translation * 10.4f - q.rotatedVector(QVector3D(0, 7.5f, 9.0f));
+                            fprintf(stderr, " original %.4f %.4f %.4f", middle.x(), middle.y(), middle.z());
+                            for (float value : r)
+                                fprintf(stderr, " %.5f", value);
+                        }
+                    }
+                    if (const auto four = fourPointHeadPose(faces[i], frame.size())) {
+                        const QMatrix3x3 r = four->rotation.toRotationMatrix();
+                        fprintf(stderr, " four %.4f %.4f %.4f", four->translation.x(), four->translation.y(), four->translation.z());
+                        for (int k = 0; k < 9; ++k)
+                            fprintf(stderr, " %.5f", r.constData()[(k % 3) * 3 + k / 3]);
+                    }
+                    fprintf(stderr, "\nheadpts");
+                    for (const QPointF &point : dense[i].mid(0, ownBasis.points))
+                        fprintf(stderr, " %.3f %.3f", point.x(), point.y());
+                    fprintf(stderr, " |");
+                    for (float value : i < read.size() ? read[i] : QList<float>())
+                        fprintf(stderr, " %.4f", value);
+                    fprintf(stderr, "\n");
+                }
+            }
+        } else {
+            ownStates.clear();
+        }
+    } else {
+        ownStates.clear();
+    }
     // Where the faces' points are on the screen, for scripts that ask a head (they get it at the next frame).
     if (host && trackFaces && frame.width() > 0 && frame.height() > 0) {
         QList<QList<QPointF>> found;
@@ -527,7 +792,7 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                     measures.blink = both("EyeBlinkLeft", "EyeBlinkRight");
                     expressionWeights.append(own);
                 } else if (!faceMeshModel.isEmpty()) {
-                    const FaceMeshFit fit = fitFaceMesh(faceMeshModel, faceFitter, points, frame.size(), 368.118 / 360 * frame.height());
+                    const FaceMeshFit fit = faceMeshFitFor(int(i), faces[i], frame.size(), 368.118 / 360 * frame.height());
                     const auto weight = [&](const char *name) {
                         const int index = faceMeshModel.expression(name);
                         return fit.valid && index >= 0 ? double(fit.weights[size_t(index)]) : -1.0;
@@ -621,6 +886,33 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
             fit.valid = true;
         }
     }
+    // With our own basis giving the poses, the same from it: the model's vertices for the fitted
+    // face (basisCandide) seen through the camera under the head's pose.
+    if (poseFromBasis && !ownFaceFit) {
+        for (qsizetype i = 0; i < faceFits.size() && i < faces.size() && i < basisCandide.size(); ++i) {
+            const auto pose = estimateHeadPose(faces[i], frame.size());
+            if (!pose || basisCandide[i].isEmpty())
+                continue;
+            const auto seen = [&](const QVector3D &point) {
+                const QVector3D at = pose->rotation.rotatedVector(point * candideToHeadScale + candideToHeadOffset) + pose->translation;
+                return std::pair<QPointF, float>(QPointF(pose->center.x() + pose->focal * at.x() / -at.z(), pose->center.y() - pose->focal * at.y() / -at.z()), at.z());
+            };
+            const auto origin = seen(QVector3D());
+            if (origin.second >= 0)
+                continue;
+            CandideFit &fit = faceFits[i];
+            const QMatrix3x3 turn = pose->rotation.toRotationMatrix();
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column)
+                    fit.rotation[row][column] = turn(row, column);
+            fit.scale = pose->focal / (-origin.second / candideToHeadScale);
+            fit.translation = origin.first;
+            fit.vertices.clear();
+            for (const QVector3D &vertex : std::as_const(basisCandide[i]))
+                fit.vertices.append(seen(vertex).first);
+            fit.valid = true;
+        }
+    }
     // A point on the face a Head is attached to, in head space: three Candide vertices
     // weighted, on the model as the fitted expression moves it (so that something
     // pinned to a lip follows the mouth). SNAPCAM_RIGID_ATTACH=1 keeps the resting model.
@@ -639,6 +931,9 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                 expressive.insert(face, head.valid ? head.vertices(headRegressor) : candide.vertices);
             }
             model = &expressive[face];
+        } else if (!rigid && fittedShape && poseFromBasis && face >= 0 && face < basisCandide.size() && !basisCandide[face].isEmpty()) {
+            // With our own basis: the model as the fitted face has it.
+            model = &basisCandide[face];
         } else if (!rigid && face >= 0 && face < headFits.size() && headFits[face].valid) {
             if (!expressive.contains(face)) {
                 // Only the jaw moves the attachment points, and it is set from the landmarks
@@ -1323,20 +1618,26 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                             continue;
                         } else if (const auto pose = estimateHeadPose(faces[effect.trackedFaceIndex], frame.size()); !pose) {
                             reason = QStringLiteral("No head pose.");
-                        } else if (faceMeshModel.isEmpty() && !effect.faceSkin &&
+                        } else if ((faceMeshModel.isEmpty() || (faceMeshModel.own && (effect.trackedFaceIndex >= ownFits.size() ||
+                                                                                    !ownFits[effect.trackedFaceIndex].valid))) &&
+                                   !effect.faceSkin &&
                                    (denseFace.eyes.points.isEmpty() || tracker.meshPoints().size() != faces.size())) {
                             reason = QStringLiteral("Its mesh is the tracked eyes or mouth without the face, which needs the face mesh files from the bundle.");
                         } else {
                             const FacePoints &points = faces[effect.trackedFaceIndex];
-                            if (!faceMeshModel.isEmpty()) {
-                                // The original's mesh, fitted by its own network: once a face a frame.
+                            // Our own mesh is fitted from the tracker's 468 points before the
+                            // drawing (ownFits); without that fit there is no mesh to draw.
+                            const bool meshFitted = !faceMeshModel.isEmpty() &&
+                                                    (!faceMeshModel.own || (effect.trackedFaceIndex < ownFits.size() &&
+                                                                            ownFits[effect.trackedFaceIndex].valid));
+                            if (meshFitted) {
+                                // Once a face a frame.
                                 if (!faceMeshFits.contains(effect.trackedFaceIndex))
                                     faceMeshFits.insert(effect.trackedFaceIndex,
-                                                        fitFaceMesh(faceMeshModel, faceFitter, QList<QPointF>(points.begin(), points.begin() + 68),
-                                                                    frame.size(), pose->focal));
+                                                        faceMeshFitFor(effect.trackedFaceIndex, points, frame.size(), pose->focal));
                                 faceGeometry = fittedFaceMesh(faceMeshModel, faceMeshFits[effect.trackedFaceIndex], effect.faceSkin, effect.faceEyes,
                                                               effect.faceEyeCorners, effect.faceMouth);
-                                faceSource = "the original's face mesh";
+                                faceSource = faceMeshModel.own ? "our own face mesh" : "the original's face mesh";
                             }
                             // Without those files: a stand-in from the tracked points.
                             // How far each point is from the camera. Points that sit on a
@@ -1351,7 +1652,7 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                                     tuned = {parts[0].toFloat(), parts[1].toFloat(), parts[2].toFloat(), parts[3].toFloat()};
                                 return tuned;
                             }();
-                            if (faceMeshModel.isEmpty()) {
+                            if (!meshFitted) {
                                 // SNAPCAM_DENSE_FLIP=1 turns the layout the other way up, for checking it.
                                 static const bool denseFlip = qEnvironmentVariableIntValue("SNAPCAM_DENSE_FLIP");
                                 const QList<QList<QPointF>> dense = denseFace.isEmpty() ? QList<QList<QPointF>>() : tracker.meshPoints();
@@ -1548,9 +1849,7 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                                 } else {
                                     if (!faceMeshFits.contains(effect.headFace))
                                         faceMeshFits.insert(effect.headFace,
-                                                            fitFaceMesh(faceMeshModel, faceFitter,
-                                                                        QList<QPointF>(faces[effect.headFace].begin(), faces[effect.headFace].begin() + 68),
-                                                                        frame.size(), pose->focal));
+                                                            faceMeshFitFor(effect.headFace, faces[effect.headFace], frame.size(), pose->focal));
                                     const FaceMeshFit &fit = faceMeshFits[effect.headFace];
                                     if (!fit.valid) {
                                         reason = QStringLiteral("The face mesh could not be fitted.");
@@ -1743,8 +2042,7 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                     if (reason.isEmpty()) {
                         const FacePoints &points = faces[effect.faceIndex];
                         if (!faceMeshFits.contains(effect.faceIndex))
-                            faceMeshFits.insert(effect.faceIndex, fitFaceMesh(faceMeshModel, faceFitter, QList<QPointF>(points.begin(), points.begin() + 68),
-                                                                              frame.size(), pose->focal));
+                            faceMeshFits.insert(effect.faceIndex, faceMeshFitFor(effect.faceIndex, points, frame.size(), pose->focal));
                         const FaceMeshFit &fit = faceMeshFits[effect.faceIndex];
                         bool drawn = false;
                         // The iris is taken to sit at the front of the eyeball, looking straight

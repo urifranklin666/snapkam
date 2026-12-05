@@ -365,7 +365,7 @@ FaceMeshFit fitFaceMesh(const FaceMeshModel &model, const FaceMeshFitter &fitter
                         double focal)
 {
     FaceMeshFit fit;
-    if (model.isEmpty() || fitter.isEmpty() || landmarks.size() < 68 || frame.isEmpty() || focal <= 0)
+    if (model.isEmpty() || model.own || fitter.isEmpty() || landmarks.size() < 68 || frame.isEmpty() || focal <= 0)
         return fit;
     // The network takes the landmarks in a frame of their own: upright, about
     // one face wide per unit, centred on the face. It is told where the

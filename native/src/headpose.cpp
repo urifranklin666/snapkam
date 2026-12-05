@@ -114,6 +114,11 @@ void setHeadPoseSource(std::function<std::optional<HeadPose>(const FacePoints &,
     poseSource = std::move(source);
 }
 
+std::optional<HeadPose> fourPointHeadPose(const FacePoints &face, QSize frame)
+{
+    return solvePose(face, frame, nullptr);
+}
+
 std::optional<HeadPose> estimateHeadPose(const FacePoints &face, QSize frame)
 {
     if (poseSource)
