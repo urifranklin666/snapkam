@@ -36,7 +36,7 @@ SnapKam runs on Linux and on Windows. Both are the same app: the Lens engine, th
 - **Linux:** x86-64 with a graphics card that does OpenGL ES 3, plus `v4l2loopback` and FFmpeg for the virtual camera.
 - **Windows:** Windows 10 (version 1809 or later) or Windows 11, on a 64-bit PC. The installer brings everything else.
 - A camera.
-- **Lenses are not included.** SnapKam draws Lens packages with the shared resource bundle from Snap Camera 1.21.0. On Linux it reads the bundle from your own copy of Snap Camera; on Windows it offers to download it the first time you open the Lens browser. The built-in effects need neither and work straight away.
+- **Lenses are not included.** Wear one you already have, import a Lens package, or open the **Discover** page: it searches the community archive (Jaku's) for a Lens, shows a preview and imports it. Discover sends your search words to that archive, and does nothing until you open the page. SnapKam draws with its own resources; the only first-run download is the dlib face model, which cannot be shipped. The built-in effects work straight away.
 
 ## Install
 
@@ -44,7 +44,7 @@ SnapKam runs on Linux and on Windows. Both are the same app: the Lens engine, th
 
 1. Download `SnapKam-Setup.exe` from the [Releases page](https://github.com/urifranklin666/snapkam/releases) and run it. It asks for administrator rights once, to register the SnapKam camera with Windows.
 2. The installer is not code-signed, so Windows SmartScreen says "Windows protected your PC". Choose **More info**, then **Run anyway**.
-3. Open SnapKam from the Start menu. For Lenses, choose **Download** at the top of the Lens browser.
+3. Open SnapKam from the Start menu. Open the **Discover** tab in the Lens browser to find a Lens.
 
 The full guide, with building from source and the known limits, is in the [Windows README](windows/README.md).
 
