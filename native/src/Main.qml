@@ -833,7 +833,8 @@ ApplicationWindow {
                 anchors.bottomMargin: 0
                 spacing: 10
 
-                // Lenses need Snap Camera's resource files, fetched once (tools/fetch_snap_resources.py).
+                // Face effects need the face model, fetched once (tools/fetch_snap_resources.py);
+                // builds without their own resources also fetch Snap Camera's.
                 Rectangle {
                     visible: !backend.lensResourcesReady
                     Layout.fillWidth: true
@@ -852,7 +853,7 @@ ApplicationWindow {
                             wrapMode: Text.WordWrap
                             color: window.ink
                             font.pixelSize: 13
-                            text: qsTr("Lenses need a one-time download of Snap Camera's resource files. Effects work without it.")
+                            text: qsTr("Face effects need a one-time download of the face model. Effects that do not follow a face work without it.")
                         }
                         ProgressBar {
                             Layout.fillWidth: true
