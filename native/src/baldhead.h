@@ -12,13 +12,13 @@
 // mixed back to the plain camera toward the bottom of the screen
 // (smoothstep from 1 - edgecrop over edgeBlur, measured up from the bottom).
 //
-// **Fitted, not read from the client:** where the square lies. The scene
-// gives the provider's settings (textureScale 1.25, a weight of 0.1 between
-// the eyes and the mouth for the middle); how the client sizes the square
-// from the face is not known, and `faceSides` below is chosen by the score
-// against the one captured original that shows the bare head (59916991010:
-// 4.2 gives 2.36, 4.35 2.30, 4.5 2.48; a shift of the middle up or down by a
-// tenth of the unit costs 0.2 or more).
+// **Where the square lies** is read from the client (runtime/scratch/facecrop-re, its
+// FaceCropAlignment of type 2, the only one the captured Lenses use): with A and B the
+// middles of the eyes (points 42 to 47 and 36 to 41), E their middle and M the middle of the
+// mouth's corners (48 and 54), the square's middle is E + weight * (M - E), its half side
+// the jaw's width (point 0 to point 16) times the provider's textureScale, and its turn
+// atan2(d.y + U.x, d.x - U.y) for d = A - B and U = E - M: the mean of the eye line's turn
+// and that of the line from the mouth to the eyes. Nothing is smoothed or kept in the picture.
 
 #include "dnnmodel.h"
 
@@ -41,9 +41,9 @@ struct Settings {
     double textureScale = 1.25; // the provider's
     double mouthWeight = 0.1;   // the middle: from between the eyes (0) toward the mouth (1)
     double edgecrop = 0.9, edgeBlur = 0.2; // the layer's material
-    // The square's side before textureScale, in eye-to-mouth distances.
-    double faceSides = 4.35;
-    // The middle's shift toward the top of the head, in the same unit.
+    // The square's side over the client's (twice the jaw's width times textureScale), for measuring.
+    double faceSides = 1;
+    // The middle's shift toward the top of the head, in eye-to-mouth distances, for measuring.
     double lift = 0.0;
     // False for a layer that shows the square whole (the "Bald Character" component's material
     // has no fade toward the bottom of the screen).
@@ -67,14 +67,14 @@ inline Square squareFor(const QList<QPointF> &points, const Settings &settings)
     Square square;
     if (points.size() < 68)
         return square;
-    const QPointF left = middle(points, 36, 41), right = middle(points, 42, 47), mouth = middle(points, 48, 67);
-    const QPointF eyes = (left + right) / 2, down = mouth - eyes;
-    const double unit = std::hypot(down.x(), down.y());
-    if (!(unit > 1))
+    const QPointF left = middle(points, 36, 41), right = middle(points, 42, 47), mouth = (points[48] + points[54]) / 2;
+    const QPointF eyes = (left + right) / 2, across = right - left, up = eyes - mouth;
+    const double jaw = std::hypot(points[16].x() - points[0].x(), points[16].y() - points[0].y());
+    if (!(jaw > 1))
         return square;
-    square.turn = std::atan2(right.y() - left.y(), right.x() - left.x());
-    square.centre = eyes + down * settings.mouthWeight - down * settings.lift;
-    square.side = unit * settings.faceSides * settings.textureScale;
+    square.turn = std::atan2(across.y() + up.x(), across.x() - up.y());
+    square.centre = eyes - up * settings.mouthWeight + up * settings.lift;
+    square.side = 2 * jaw * settings.faceSides * settings.textureScale;
     return square;
 }
 

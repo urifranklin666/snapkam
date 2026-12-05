@@ -53,6 +53,17 @@ int main()
           "a ring stopped inside the opaque part stays opaque");
     check(irisMesh(QPointF(500, 250), 0, 0.5f, 1.0f, wide, frame).indices.isEmpty(), "no radius, no mesh");
 
+    // The iris the tracker's helper saw: two numbers of other things, then two irises of five points.
+    QList<float> extra{0.25f, 0.75f};
+    for (const QPointF &centre : {QPointF(900, 250), QPointF(520, 245)})
+        for (const QPointF &offset : {QPointF(0, 0), QPointF(40, 0), QPointF(0, -40), QPointF(-40, 0), QPointF(0, 40)})
+            extra << float(centre.x() + offset.x()) << float(centre.y() + offset.y());
+    const auto seen = trackedIris(extra, 2, wide);
+    check(seen && seen->centre == QPointF(520, 245) && std::abs(seen->radius - 40) < 1e-4, "the iris inside the eye is the one taken");
+    const std::array<QPointF, 6> elsewhere{QPointF(100, 50), QPointF(120, 40), QPointF(160, 40), QPointF(180, 50), QPointF(160, 60), QPointF(120, 60)};
+    check(!trackedIris(extra, 2, elsewhere), "an eye with no iris seen in it has none");
+    check(!trackedIris(extra.mid(0, 10), 2, wide), "a helper that read no irises gives none");
+
     // The fitted face mesh as geometry: parts are switched, texture vertices kept.
     FaceMeshModel model;
     model.vertexCount = 4;

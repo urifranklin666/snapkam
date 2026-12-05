@@ -1617,6 +1617,12 @@ int main(int argc, char **argv)
             const QImage cameraFrame = prepareCameraFrame(input, input.size(), true);
             GpuLensReport report;
             QImage frame = lens.render(cameraFrame, time, &report, error);
+            // SNAPCAM_SERVE_REPORT=N prints what the Nth frame drew, for checking a replay.
+            static const int reported = qEnvironmentVariableIntValue("SNAPCAM_SERVE_REPORT");
+            static int served = 0;
+            if (++served == reported)
+                for (const QString &text : std::as_const(report.lines))
+                    fprintf(stderr, "%s\n", qPrintable(text));
             time += 1.0 / 30.0;
             if (frame.isNull()) {
                 const quint32 failure[4] = {qToLittleEndian(0x4c534631u), 0, 0, qToLittleEndian(1u)};

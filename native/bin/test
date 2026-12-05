@@ -32,6 +32,10 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
         $(pkg-config --cflags --libs Qt6Core) -o build/resourcefetch-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/candide_test.cpp src/candide.cpp src/candidefit.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -o build/candide-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/headregressor_test.cpp src/headregressor.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -o build/headregressor-test
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/clientlandmarks_test.cpp \
+        $(pkg-config --cflags --libs Qt6Gui) -pthread -o build/clientlandmarks-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lensmesh_test.cpp src/lensmesh.cpp src/scenerecords.cpp \
         $(pkg-config --cflags --libs Qt6Gui egl) -o build/lensmesh-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/facestretch_test.cpp \
@@ -90,5 +94,7 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
 # The client's own model is checked too when the local bundle is there.
 candide="$native_dir/../Snap Camera/CoreResources.bundle/Candide/candide3reduce14AU"
 if [[ -f "$candide" ]]; then "$native_dir/build/candide-test" "$candide"; else "$native_dir/build/candide-test"; fi
+"$native_dir/build/headregressor-test"
+"$native_dir/build/clientlandmarks-test"
 bundle="$native_dir/../Snap Camera/CoreResources.bundle"
 if [[ -f "$bundle/TrackingData/Mesh_V3/FaceMeshModel.bin" ]]; then "$native_dir/build/facemeshfit-test" "$bundle"; else "$native_dir/build/facemeshfit-test"; fi

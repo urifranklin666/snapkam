@@ -25,6 +25,10 @@ public:
     // (tools/face_detector.py --serve) instead of the dlib detector: it also
     // finds turned, small and dim faces. Falls back to dlib if it fails.
     void useFaceDetector(const QString &program, const QStringList &arguments);
+    // With the mesh model, take the 68 landmarks from the original's own landmark stage, given
+    // its file (TrackingData/FaceRegressor.bin; clientlandmarks.h). The mesh model still finds
+    // and follows the face and gives the expression and the irises. An empty file switches it off.
+    bool useClientLandmarks(const QByteArray &file, QString &error);
     // Waits up to `waitMs` for the helper. True when it is in use.
     bool landmarkHelperReady(int waitMs = 0);
     // The mesh model's 468 raw points for each face being followed, in frame

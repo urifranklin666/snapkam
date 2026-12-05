@@ -97,6 +97,11 @@ struct LensImageEffect {
     // it, 1 covers the rectangle and overflows, 0 fits inside (0 is unverified).
     int textureStretch = 2;
     QSize textureSize; // of the main texture; empty when it is frame-sized
+    // Set when a RectangleSetter on the object lays it over a face's crop square
+    // (Provider.FaceCropTextureProvider): the face, and the square's settings. The renderer
+    // then places the rectangle each frame, and leaves the image out when the face is not there.
+    int cropFace = -1;
+    double cropScale = 1.25, cropMouthWeight = 0.1;
     QList<GpuPass> passes;
     QString problem;
 };
@@ -254,6 +259,25 @@ struct LensDrawList {
     // template's layer): what the script feeds the model's second input, by its `mode`.
     bool hairModelByComponent = false;
     QList<float> hairModelCondition;
+    // Models scripts built (MLComponent.build): the archive member, what each input is fed and
+    // which outputs are shown as textures. The renderer runs each one every frame and hands the
+    // output pictures over under their `key`, as it does a mask.
+    struct Model {
+        QString component;
+        QString file;
+        struct Input {
+            QString name;
+            bool crop = false; // a face's crop square of the camera picture; otherwise numbers the script gives
+            int face = 0;
+            double scale = 1.25, mouthWeight = 0.1;
+        };
+        QList<Input> inputs;
+        struct Output {
+            QString name, key; // `key` is empty for an output only read as numbers
+        };
+        QList<Output> outputs;
+    };
+    QList<Model> models;
     // The kinds of segmentation mask the archive's textures name ("background", "body" ...),
     // whether a camera or a material uses them.
     QStringList segmentationKinds;

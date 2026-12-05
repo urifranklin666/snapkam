@@ -359,8 +359,17 @@ static QByteArray sources(const QString &path)
                "builder.setName('cond');\n"
                "builder.setShape(new vec3(1, 1, 4));\n"
                "var placeholder = builder.build();\n"
-               "placeholder.data.set(2);\n"
-               "script.picture.mainPass.seen = new vec2(placeholder.data.get(), placeholder.name === 'cond' ? 1 : 0);\n";
+               "placeholder.data.set([2, 3]);\n"
+               "var out = MachineLearning.createOutputBuilder().setName('picture').setOutputMode(MachineLearning.OutputMode.Texture).build();\n"
+               "var numbers = MachineLearning.createOutputBuilder().setName('numbers').build();\n"
+               "var ml = script.getSceneObject().createComponent('Component.MLComponent');\n"
+               "var loaded = 0;\n"
+               "ml.onLoadingFinished = function () { loaded = ml.getOutput('picture').texture ? 1 : 0; };\n"
+               "ml.build([placeholder, out, numbers]);\n"
+               "script.picture.mainPass.seen = new vec2(placeholder.data[1] + placeholder.data.length, placeholder.name === 'cond' ? 1 : 0);\n"
+               "script.createEvent('UpdateEvent').bind(function () {\n"
+               "    script.picture.mainPass.later = new vec2(loaded, numbers.data.length ? numbers.data[1] : -1);\n"
+               "});\n";
     if (path == "Files/childscript.js")
         return "script.api.made = (script.api.made || 0) + 1;\n";
     if (path == "Files/copydriver.js")
@@ -1042,7 +1051,24 @@ static void mlPlaceholders()
     check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 && host.result().runs[0].error.isEmpty(),
           "a built ML input placeholder takes a value");
     const auto *seen = find(host.result(), "seen");
-    check(seen && seen->value == QJsonArray{0, 1}, "the placeholder keeps its name and answers its data");
+    check(seen && seen->value == QJsonArray{7, 1}, "the placeholder keeps its name and holds as many numbers as its shape");
+    // The model the script built: the renderer is told of it and of the texture its picture output becomes,
+    // reads the numbers the script gave, and hands back the numbers the model gave.
+    bool built = false, texture = false;
+    for (const auto &write : host.result().writes) {
+        built = built || (write.kind == "property" && write.type == "Component.MLComponent" && write.name == "build" &&
+                          write.value.toObject().value("inputs").toArray().size() == 1 && write.value.toObject().value("outputs").toArray().size() == 2);
+        texture = texture || (write.kind == "property" && write.type == "Asset.Texture" && write.name == "control" &&
+                              write.value.toObject().value("type") == "Provider.ModelOutputTextureProvider" &&
+                              write.value.toObject().value("output") == "picture");
+    }
+    check(built && texture, "building a model tells the renderer of it and of its picture");
+    const auto given = host.modelInputs();
+    check(given.size() == 1 && given.constBegin()->value("cond") == QList<float>{2, 3, 0, 0}, "the numbers given to a model's input are handed over");
+    check(host.setModelOutputs({{given.constBegin().key(), {{"numbers", {5, 6}}}}}, error) && host.update(0.1, 0.1, error),
+          "a model's numbers are taken, and the next frame runs");
+    const auto *later = find(host.result(), "later");
+    check(later && later->value == QJsonArray{1, 6}, "loading is reported before the next frame, and the script reads the model's numbers");
 }
 
 // Older APIs: logging, device class, toEuler, light layers, trigger, destroy and setParent.

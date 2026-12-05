@@ -1,5 +1,7 @@
 #pragma once
 
+#include "baldhead.h"
+#include "headregressor.h"
 #include "dnnmodel.h"
 #include "densefacemesh.h"
 #include "candidefit.h"
@@ -133,6 +135,26 @@ private:
     // With modelsMayLag: the newest answers, a face each, and the ones being worked out.
     QList<dnn::Tensor> baldAnswers;
     std::future<QList<dnn::Tensor>> baldJob;
+    // Models scripts built, by archive member, and the numbers they gave last, by component and output.
+    QHash<QString, std::shared_ptr<dnn::Model>> scriptModels;
+    QHash<QString, QHash<QString, QList<float>>> modelNumbers;
+    QHash<QString, QString> scriptModelProblems;
+    // One run of a script-built model: what it is, the numbers its script gave and its face's square.
+    struct ScriptModelJob {
+        LensDrawList::Model wanted;
+        std::shared_ptr<dnn::Model> model;
+        QHash<QString, QList<float>> numbers;
+        baldhead::Square square;
+    };
+    // What the last finished runs gave: pictures by key, numbers by component and output, and what to report.
+    struct ScriptModelAnswers {
+        bool made = false;
+        QHash<QString, QImage> pictures;
+        QHash<QString, QHash<QString, QList<float>>> numbers;
+        QStringList lines;
+    };
+    ScriptModelAnswers scriptModelAnswers;
+    std::future<ScriptModelAnswers> scriptModelJob;
     QString baldModelProblem;
     bool baldModelRead = false;
     // The last picture it repainted and what it was made from: a still is repainted once.
@@ -150,6 +172,8 @@ private:
     FaceMeshModel faceMeshModel;     // the original's face mesh and the network that fits it, when their files are there
     FaceMeshFitter faceFitter;
     EyeballCentres eyeballs;
+    HeadRegressor headRegressor;
+    bool poseFromRegressor = false; // the original's head fit gives the poses
     DenseFaceMesh denseFace; // our own tracked mesh's layout, when the original's files are absent
     QList<CandideFit> headFits; // last frame's, by face
     LensDrawList base;  // as resolved from the archive

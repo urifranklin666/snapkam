@@ -100,6 +100,10 @@ public:
     bool setFaces(const QList<QList<QPointF>> &faces, QString &error);
     // The face mesh network's expression weights, per face, by name ("EyeBlinkLeft" ...).
     bool setFaceExpressions(const QList<QHash<QString, double>> &weights, QString &error);
+    // The numbers the models scripts built gave in the last frame, by component UID and output
+    // name, and the numbers scripts have given those models' inputs, by component and input name.
+    bool setModelOutputs(const QHash<QString, QHash<QString, QList<float>>> &outputs, QString &error);
+    QHash<QString, QHash<QString, QList<float>>> modelInputs();
     // Every script's current status, and every write so far in the order made.
     LensScriptResult &result() { return state; }
 

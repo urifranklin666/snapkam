@@ -13,6 +13,17 @@ precision mediump float;
 #endif
 precision highp int;
 
+// The ES profiles the client's header names. Shaders compare SC_GLES_VERSION
+// (which neither header defines) against one of these, so leaving them out made
+// every `#if SC_GLES_VERSION == SC_GLES_VERSION_20` true: the ES2 branch, e.g.
+// the warp channel signed_blendsss.glsl reads (.ra instead of .rg).
+#ifdef GL_ES
+#define SC_GLES_VERSION_20 2000
+#define SC_GLES_VERSION_30 3000
+#define SC_GLES_VERSION_31 3100
+#define SC_GLES_VERSION_32 3200
+#endif
+
 #ifndef SC_EPSILON
 #define SC_EPSILON 1e-6
 #endif

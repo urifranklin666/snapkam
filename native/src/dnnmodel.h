@@ -14,8 +14,9 @@
 //           (0 product, 1 sum), 79 resize scale, 50 = tensor (repeated:
 //           weights, then bias) {1..4 dims, 5 little-endian half floats}
 //
-// Only what the bald-head models use is run: conv (plain and depthwise), relu,
-// eltwise, nearest resize and concat. Another operation is an error
+// Only what the bald-head models and the client's landmark network use is run:
+// conv (plain and depthwise), relu, prelu (one slope), sigmoid, pool (the mean of
+// each whole plane), eltwise, nearest resize and concat. Another operation is an error
 // that names it. Values are planes of floats, channel after channel.
 
 #include <QByteArray>
@@ -24,6 +25,7 @@
 #include <QHash>
 #include <QString>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -46,7 +48,8 @@ struct Tensor {
 };
 
 struct Layer {
-    enum Kind { Conv, Relu, Eltwise, Resize, Concat } kind = Relu;
+    enum Kind { Conv, Relu, Eltwise, Resize, Concat, Prelu, Sigmoid, Pool } kind = Relu;
+    float slope = 0;      // Prelu: what a value below zero is multiplied by
     QList<QByteArray> inputs;
     QByteArray output;
     // Conv: weights are outputs x (inputs / groups) x kernelRows x kernelColumns.
@@ -65,6 +68,10 @@ struct Model {
         int channels = 0, height = 0, width = 0;
     };
     QList<Extra> extras;
+    // Every value the file names as an output, `output` first.
+    QList<QByteArray> outputs;
+    // Their sizes as the file states them (channels, rows, columns), where it does.
+    QHash<QByteArray, std::array<int, 3>> outputShapes;
     QList<Layer> layers;
     bool isEmpty() const { return layers.isEmpty(); }
 };
@@ -181,12 +188,23 @@ inline bool readModel(const QByteArray &file, Model &model, QString &error)
                 model.input = field.bytes.toByteArray();
             else
                 model.extras.append({field.bytes.toByteArray(), 0, 0, 0});
-        } else if (field.number == 13 && field.wire == 2 && model.output.isEmpty()) {
+        } else if (field.number == 13 && field.wire == 2) {
             QList<Field> described;
             if (readFields(field.bytes, described))
                 for (const Field &part : std::as_const(described))
-                    if (part.number == 1 && part.wire == 2)
-                        model.output = part.bytes.toByteArray();
+                    if (part.number == 1 && part.wire == 2) {
+                        if (model.output.isEmpty())
+                            model.output = part.bytes.toByteArray();
+                        model.outputs.append(part.bytes.toByteArray());
+                    } else if (part.number == 2 && part.wire == 2 && !model.outputs.isEmpty()) {
+                        QList<Field> sizes;
+                        std::array<int, 3> shape{0, 0, 0};
+                        if (readFields(part.bytes, sizes))
+                            for (const Field &size : std::as_const(sizes))
+                                if (size.wire == 0 && size.number >= 1 && size.number <= 3)
+                                    shape[size_t(size.number - 1)] = int(size.number64);
+                        model.outputShapes.insert(model.outputs.last(), shape);
+                    }
         } else if (field.number == 10 && field.wire == 2) {
             QList<Field> parts, operation;
             if (!readFields(field.bytes, parts)) {
@@ -196,6 +214,7 @@ inline bool readModel(const QByteArray &file, Model &model, QString &error)
             Layer layer;
             QByteArray type;
             QList<std::vector<float>> tensors;
+            QList<QByteArray> rawTensors; // the same, as the bytes they are stored in
             float scale = 2;
             int mode = 0;
             for (const Field &part : std::as_const(parts)) {
@@ -218,6 +237,7 @@ inline bool readModel(const QByteArray &file, Model &model, QString &error)
                     if (readFields(part.bytes, tensor))
                         for (const Field &piece : std::as_const(tensor))
                             if (piece.number == 5 && piece.wire == 2) {
+                                rawTensors.append(piece.bytes.toByteArray());
                                 values.resize(size_t(piece.bytes.size() / 2));
                                 for (size_t i = 0; i < values.size(); ++i) {
                                     quint16 half;
@@ -259,6 +279,21 @@ inline bool readModel(const QByteArray &file, Model &model, QString &error)
             } else if (type == "eltwise") {
                 layer.kind = Layer::Eltwise;
                 layer.product = mode == 0;
+            } else if (type == "prelu") {
+                // One slope, kept as a whole float (the other tensors are halves).
+                layer.kind = Layer::Prelu;
+                if (rawTensors.isEmpty() || (rawTensors[0].size() != 4 && rawTensors[0].size() != 2)) {
+                    error = QStringLiteral("Layer %1 of the model is a prelu with a slope for each channel, which is not run.").arg(model.layers.size());
+                    return false;
+                }
+                if (rawTensors[0].size() == 4)
+                    layer.slope = qFromLittleEndian<float>(rawTensors[0].constData());
+                else
+                    layer.slope = tensors[0][0];
+            } else if (type == "sigmoid") {
+                layer.kind = Layer::Sigmoid;
+            } else if (type == "pool") {
+                layer.kind = Layer::Pool;
             } else if (type == "concat") {
                 layer.kind = Layer::Concat;
             } else if (type == "resize") {
@@ -287,6 +322,8 @@ inline bool readModel(const QByteArray &file, Model &model, QString &error)
     }
     if (model.output.isEmpty())
         model.output = model.layers.last().output;
+    if (model.outputs.isEmpty())
+        model.outputs.append(model.output);
     return true;
 }
 
@@ -449,7 +486,9 @@ inline bool decoderStage(const Layer &resize, const Layer &depthwise, const QLis
 
 // The model's output for `input` (which must have the model's input shape) and, for a model
 // with more inputs, `extras` by name, each of its own shape.
-inline bool run(const Model &model, const Tensor &input, Tensor &output, QString &error, const QHash<QByteArray, Tensor> &extras = {})
+// `others`, when given, receives the model's outputs after the first by name.
+inline bool run(const Model &model, const Tensor &input, Tensor &output, QString &error, const QHash<QByteArray, Tensor> &extras = {},
+                QHash<QByteArray, Tensor> *others = nullptr)
 {
     if (input.channels != model.channels || input.height != model.height || input.width != model.width) {
         error = QStringLiteral("The model takes %1x%2x%3.").arg(model.channels).arg(model.height).arg(model.width);
@@ -469,6 +508,8 @@ inline bool run(const Model &model, const Tensor &input, Tensor &output, QString
         for (const QByteArray &name : layer.inputs)
             ++uses[name];
     ++uses[model.output];
+    for (const QByteArray &name : model.outputs)
+        ++uses[name];
     QHash<QByteArray, Tensor> values;
     values.insert(model.input, input);
     for (const Model::Extra &extra : model.extras)
@@ -505,7 +546,7 @@ inline bool run(const Model &model, const Tensor &input, Tensor &output, QString
                 relu.kind == Layer::Relu && relu.inputs == QList<QByteArray>{depthwise.output} && uses.value(depthwise.output) == 1 &&
                 uses.value(relu.output) == points.size() && depthwise.groups == small.channels && depthwise.outputs == small.channels &&
                 depthwise.stride == 1 && depthwise.kernelRows == depthwise.kernelColumns && depthwise.padRows == depthwise.padColumns &&
-                2 * depthwise.padRows == depthwise.kernelRows - 1 && relu.output != model.output) {
+                2 * depthwise.padRows == depthwise.kernelRows - 1 && relu.output != model.output && !model.outputs.contains(relu.output)) {
                 QList<Tensor> made;
                 if (!decoderStage(layer, depthwise, points, small, made, error))
                     return false;
@@ -531,6 +572,27 @@ inline bool run(const Model &model, const Tensor &input, Tensor &output, QString
                 for (float *value = made.plane(first), *stop = made.plane(first) + size_t(end - first) * made.height * made.width; value < stop; ++value)
                     *value = std::max(*value, 0.0f);
             });
+        } else if (layer.kind == Layer::Prelu || layer.kind == Layer::Sigmoid) {
+            if (last)
+                made = std::move(values[layer.inputs[0]]);
+            else
+                made = values[layer.inputs[0]];
+            if (layer.kind == Layer::Prelu)
+                for (float &value : made.values)
+                    value = value > 0 ? value : value * layer.slope;
+            else
+                for (float &value : made.values)
+                    value = 1 / (1 + std::exp(-value));
+        } else if (layer.kind == Layer::Pool) {
+            const Tensor &a = values[layer.inputs[0]];
+            made.shape(a.channels, 1, 1);
+            const size_t count = size_t(a.height) * a.width;
+            for (int c = 0; c < a.channels; ++c) {
+                double sum = 0;
+                for (const float *value = a.plane(c), *stop = value + count; value < stop; ++value)
+                    sum += *value;
+                made.values[size_t(c)] = float(sum / double(count));
+            }
         } else if (layer.kind == Layer::Resize) {
             const Tensor &a = values[layer.inputs[0]];
             made.shape(a.channels, a.height * layer.scale, a.width * layer.scale);
@@ -565,10 +627,29 @@ inline bool run(const Model &model, const Tensor &input, Tensor &output, QString
                 to = std::copy(part.values.begin(), part.values.end(), to);
             }
         } else {
-            // Two values of one size, or one of them a single plane applied to every channel of the other.
-            const bool firstWide = values[layer.inputs[0]].channels >= values[layer.inputs[1]].channels;
+            // Two values of one size, or one of them a single plane applied to every channel of the other,
+            // or one number a channel applied to the whole of that channel.
+            const Tensor &one = values[layer.inputs[0]], &two = values[layer.inputs[1]];
+            const bool firstWide = one.channels > two.channels || (one.channels == two.channels && one.values.size() >= two.values.size());
             const QByteArray wideName = layer.inputs[firstWide ? 0 : 1], otherName = layer.inputs[firstWide ? 1 : 0];
             const Tensor &wideValue = values[wideName], &other = values[otherName];
+            const bool perChannel = other.channels == wideValue.channels && other.height == 1 && other.width == 1 &&
+                                    (wideValue.height != 1 || wideValue.width != 1);
+            if (perChannel) {
+                if (uses.value(wideName) == 1 && wideName != otherName)
+                    made = std::move(values[wideName]);
+                else
+                    made = wideValue;
+                const size_t count = size_t(made.height) * made.width;
+                for (int c = 0; c < made.channels; ++c) {
+                    const float with = other.values[size_t(c)];
+                    for (float *to = made.plane(c), *stop = to + count; to < stop; ++to)
+                        *to = layer.product ? *to * with : *to + with;
+                }
+                dropUsed(layer);
+                values.insert(layer.output, std::move(made));
+                continue;
+            }
             if (wideValue.height != other.height || wideValue.width != other.width || (other.channels != wideValue.channels && other.channels != 1)) {
                 error = QStringLiteral("Layer %1 of the model combines values of different sizes.").arg(index);
                 return false;
@@ -597,6 +678,10 @@ inline bool run(const Model &model, const Tensor &input, Tensor &output, QString
         return false;
     }
     output = values.take(model.output);
+    if (others)
+        for (const QByteArray &name : model.outputs)
+            if (name != model.output && values.contains(name))
+                others->insert(name, values.take(name));
     return true;
 }
 

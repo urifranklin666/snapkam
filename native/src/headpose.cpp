@@ -105,8 +105,20 @@ std::optional<HeadPose> solvePose(const FacePoints &face, QSize frame, const QQu
 }
 } // namespace
 
+namespace {
+std::function<std::optional<HeadPose>(const FacePoints &, QSize)> poseSource;
+}
+
+void setHeadPoseSource(std::function<std::optional<HeadPose>(const FacePoints &, QSize)> source)
+{
+    poseSource = std::move(source);
+}
+
 std::optional<HeadPose> estimateHeadPose(const FacePoints &face, QSize frame)
 {
+    if (poseSource)
+        if (const auto pose = poseSource(face, frame))
+            return pose;
     return solvePose(face, frame, nullptr);
 }
 

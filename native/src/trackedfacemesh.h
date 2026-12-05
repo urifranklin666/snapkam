@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include "facemeshfit.h"
 #include "gpupass.h"
 
@@ -136,6 +137,45 @@ inline GpuMesh3D fittedFaceMesh(const FaceMeshModel &model, const FaceMeshFit &f
         mesh.vertices << p.x() << p.y() << p.z() << 1 << n.x() << n.y() << n.z() << 1 << 0 << 0 << 1 << uv.x() << uv.y() << uv.x() << uv.y();
     }
     return mesh;
+}
+
+// An iris as the landmark model saw it: its middle and its radius, in frame pixels.
+struct TrackedIris {
+    QPointF centre;
+    double radius = 0;
+};
+
+// The iris inside one eye's outline (`lids`, the six landmarks around the eye), from what the
+// tracker's helper read besides the points (FaceTracker::meshExtras: `scores` numbers, then two
+// irises of five points each, the middle first and four on the rim). The iris whose middle is
+// nearer the eye is taken, so the order the model gives them in does not matter. Nothing when
+// the helper read none, or the nearest is outside the eye (a closed or hidden one).
+inline std::optional<TrackedIris> trackedIris(const QList<float> &extra, int scores, const std::array<QPointF, 6> &lids)
+{
+    if (extra.size() < scores + 20)
+        return std::nullopt;
+    QPointF middle;
+    for (const QPointF &lid : lids)
+        middle += lid / 6;
+    const QPointF across = lids[3] - lids[0];
+    const double width = std::hypot(across.x(), across.y());
+    std::optional<TrackedIris> best;
+    double nearest = width / 2;
+    for (int eye = 0; eye < 2; ++eye) {
+        const auto point = [&](int i) { return QPointF(extra[scores + (eye * 5 + i) * 2], extra[scores + (eye * 5 + i) * 2 + 1]); };
+        const QPointF centre = point(0);
+        const double away = std::hypot(centre.x() - middle.x(), centre.y() - middle.y());
+        if (away >= nearest)
+            continue;
+        double radius = 0;
+        for (int i = 1; i < 5; ++i)
+            radius += std::hypot(point(i).x() - centre.x(), point(i).y() - centre.y()) / 4;
+        if (radius <= 0)
+            continue;
+        nearest = away;
+        best = TrackedIris{centre, radius};
+    }
+    return best;
 }
 
 // The picture an EyeColorVisual draws over one iris: a disc around `centre`

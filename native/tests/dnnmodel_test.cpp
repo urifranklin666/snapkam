@@ -127,8 +127,8 @@ int main()
     check(out.values.size() == 32 && std::abs(out.plane(0)[2] - 4.5f) < 1e-4f, "the stride and the doubling put values where they belong");
 
     dnn::Model broken;
-    check(!dnn::readModel(number(4, 1) + bytes(7, "data") + bytes(10, layer(bytes(1, "p") + bytes(2, "pool"), {"data"}, "p")), broken, error) &&
-              error.contains("pool"),
+    check(!dnn::readModel(number(4, 1) + bytes(7, "data") + bytes(10, layer(bytes(1, "p") + bytes(2, "softmax"), {"data"}, "p")), broken, error) &&
+              error.contains("softmax"),
           "an operation that is not run is named");
     in.shape(3, 4, 4);
     check(!dnn::run(model, in, out, error), "an input of another shape is refused");
@@ -164,13 +164,20 @@ int main()
         face[i] = QPointF(80, 100);
     for (int i = 42; i <= 47; ++i)
         face[i] = QPointF(120, 100);
-    for (int i = 48; i <= 67; ++i)
-        face[i] = QPointF(100, 150);
+    face[48] = QPointF(85, 150), face[54] = QPointF(115, 150);
+    face[0] = QPointF(60, 110), face[16] = QPointF(140, 110);
     baldhead::Settings settings;
-    const baldhead::Square square = baldhead::squareFor(face, settings);
+    baldhead::Square square = baldhead::squareFor(face, settings);
     check(std::abs(square.centre.x() - 100) < 1e-6 && std::abs(square.centre.y() - 105) < 1e-6 && std::abs(square.turn) < 1e-9 &&
-              std::abs(square.side - 50 * settings.faceSides * 1.25) < 1e-6,
-          "the square sits on the face");
+              std::abs(square.side - 2 * 80 * 1.25) < 1e-6,
+          "the square sits on the face: a tenth of the way to the mouth, twice the jaw's width times the scale");
+    // A quarter turn of the face turns the square as much.
+    for (QPointF &point : face)
+        point = QPointF(-point.y(), point.x());
+    square = baldhead::squareFor(face, settings);
+    check(std::abs(square.turn - M_PI / 2) < 1e-9 && std::abs(square.side - 200) < 1e-6, "and turns with it");
+    for (QPointF &point : face)
+        point = QPointF(point.y(), -point.x());
     check(baldhead::squareFor({}, settings).side == 0, "no points, no square");
 
     // The laying over: a model whose four planes are constants. Colour 0.5 at full coverage
@@ -219,6 +226,31 @@ int main()
     whole.side = 16;
     made = baldhead::repainted(frame, constant(191.25f, 255), {whole}, settings, error);
     check(!made.isNull() && made.pixel(4, 4) == frame.pixel(4, 4) && std::abs(qRed(made.pixel(32, 30)) - 128) <= 1, "outside the square nothing changes");
+
+    // What the client's landmark network adds: a prelu with one whole-float slope, the mean of
+    // each plane, a sigmoid, and one number a channel multiplied through that channel.
+    {
+        const float slope = 0.5f;
+        QByteArray gate = number(2, 1) + number(4, 1) + number(4, 2) + number(4, 2) + number(4, 2) + bytes(7, "data");
+        gate += bytes(10, layer(bytes(1, "p") + bytes(2, "prelu") + bytes(50, number(1, 1) + bytes(5, QByteArray(reinterpret_cast<const char *>(&slope), 4))), {"data"}, "p"));
+        gate += bytes(10, layer(bytes(1, "m") + bytes(2, "pool") + number(11, 3), {"p"}, "m"));
+        gate += bytes(10, layer(bytes(1, "s") + bytes(2, "sigmoid"), {"m"}, "s"));
+        gate += bytes(10, layer(bytes(1, "out") + bytes(2, "eltwise") + number(72, 0), {"p", "s"}, "out"));
+        gate += bytes(13, bytes(1, "out"));
+        dnn::Model gated;
+        QString gateError;
+        check(dnn::readModel(gate, gated, gateError) && gated.layers.size() == 4 && gated.layers[0].kind == dnn::Layer::Prelu && gated.layers[0].slope == 0.5f,
+              "prelu, pool and sigmoid are read");
+        dnn::Tensor in, out;
+        in.shape(2, 2, 2);
+        in.values = {2, -2, 4, -4, 0, 0, 0, 0};
+        check(dnn::run(gated, in, out, gateError) && out.channels == 2 && out.height == 2, "and run");
+        // Plane 0 after the prelu is 2, -1, 4, -2: its mean 0.75, and the gate 1 / (1 + e^-0.75).
+        const float open = 1 / (1 + std::exp(-0.75f));
+        check(out.values.size() == 8 && std::abs(out.values[0] - 2 * open) < 1e-5f && std::abs(out.values[1] + open) < 1e-5f &&
+                  std::abs(out.values[3] + 2 * open) < 1e-5f && out.values[4] == 0,
+              "a plane is scaled by its own gate");
+    }
 
     if (failures == 0)
         qInfo("dnn model tests passed");

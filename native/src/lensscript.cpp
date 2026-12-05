@@ -1,4 +1,5 @@
 #include "lensscript.h"
+#include "dnnmodel.h"
 
 #include "lensmaterial.h"
 #include "sceneaccess.h"
@@ -409,6 +410,8 @@ const char prelude[] = R"JS(
                      'Component.RectangleSetter', 'Component.MLComponent', 'Component.ScreenRegionComponent'];
     // Each script component's own `script` object: what a script puts on it, other scripts read from the component.
     var scriptObjects = {};
+    // The model components scripts built, by component: their inputs and outputs by name.
+    var builtModels = {};
     // Calls a script is owed later (an answer that the original gives after the script has returned): made before the next frame's update.
     var deferred = [];
     function later(action) {
@@ -1354,12 +1357,58 @@ const char prelude[] = R"JS(
                 });
             }
             if (info.type === 'Component.MLComponent') {
-                // Model loading is not run here; the callbacks are accepted and never fire.
+                // A model a script builds (`build` with the inputs and outputs it described) is run by the
+                // renderer, which is told of it: the outputs asked for as textures become textures the
+                // renderer fills, the numbers going in and coming out pass through `__lensModelInputs`
+                // and `__lensModelOutputs` each frame, and `onLoadingFinished` is called before the next
+                // frame. A model component stored in the scene is not built here and its callbacks never fire.
                 m.onLoadingFinished = function () { return function () {}; };
                 m.onLoadingFailed = function () { return function () {}; };
                 m.load = function () { return function () {}; };
-                m.build = function () { return function () {}; };
-                m.isLoaded = function () { return false; };
+                m.build = function () {
+                    return function (placeholders) {
+                        var held = state[uid] || {}, modelUid = held.model && held.model.__uid ? held.model.__uid : '';
+                        var known = modelUid && D.things[modelUid] && D.things[modelUid].outputs || {};
+                        var ml = builtModels[uid] = { inputs: {}, outputs: {}, loaded: false };
+                        var described = { model: modelUid, inputs: [], outputs: [] };
+                        (Array.isArray(placeholders) ? placeholders : []).forEach(function (p) {
+                            if (!p || typeof p.name !== 'string') return;
+                            if (p.isInput) {
+                                ml.inputs[p.name] = p;
+                                described.inputs.push({ name: p.name, texture: p.texture && p.texture.__uid ? p.texture.__uid : '' });
+                                return;
+                            }
+                            ml.outputs[p.name] = p;
+                            var shape = known[p.name];
+                            if (shape) {
+                                p.shape = new vec3(shape[2], shape[1], shape[0]);
+                                p.data = new Float32Array(shape[0] * shape[1] * shape[2]);
+                            }
+                            if (p.asTexture) {
+                                var made = 'created:' + (++created);
+                                D.things[made] = { kind: 'asset', type: 'Asset.Texture', name: p.name, width: shape ? shape[2] : 1, height: shape ? shape[1] : 1 };
+                                record('create', made, 'Asset.Texture', p.name, null);
+                                writes.push({ kind: 'property', target: made, type: 'Asset.Texture', name: 'control', material: '',
+                                              value: { type: 'Provider.ModelOutputTextureProvider', component: uid, output: p.name } });
+                                p.texture = thing(made);
+                            }
+                            described.outputs.push({ name: p.name, texture: p.texture && p.texture.__uid ? p.texture.__uid : '' });
+                        });
+                        writes.push({ kind: 'property', target: uid, type: info.type, name: 'build', material: '', value: described });
+                        later(function () {
+                            ml.loaded = true;
+                            var done = state[uid] && state[uid].onLoadingFinished;
+                            if (typeof done === 'function') done();
+                        });
+                    };
+                };
+                m.isLoaded = function () { return !!(builtModels[uid] && builtModels[uid].loaded); };
+                m.state = function () { return builtModels[uid] ? (builtModels[uid].loaded ? 3 : 2) : 0; };
+                m.runImmediate = function () { return function () {}; };
+                m.stop = function () { return function () {}; };
+                m.cancel = function () { return function () {}; };
+                m.waitOnLoading = function () { return function () {}; };
+                m.waitOnRunning = function () { return function () {}; };
                 // The model the scene names, if any: a template only checks that one is set
                 // before it describes its inputs, so a model asset stands for it here.
                 m.model = function () { return state[uid + ':model'] || { name: info.name || 'model' }; };
@@ -1378,8 +1427,12 @@ const char prelude[] = R"JS(
                 };
                 m.getInputs = function () { return function () { return [ioOf('in:0', '')]; }; };
                 m.getOutputs = function () { return function () { return [ioOf('out:0', '')]; }; };
-                m.getInput = function () { return function (name) { return ioOf('in:' + name, name); }; };
-                m.getOutput = function () { return function (name) { return ioOf('out:' + name, name); }; };
+                m.getInput = function () {
+                    return function (name) { var ml = builtModels[uid]; return ml && ml.inputs[name] ? ml.inputs[name] : ioOf('in:' + name, name); };
+                };
+                m.getOutput = function () {
+                    return function (name) { var ml = builtModels[uid]; return ml && ml.outputs[name] ? ml.outputs[name] : ioOf('out:' + name, name); };
+                };
                 m.setInput = function () { return function () {}; };
             }
             if (info.type === 'Component.AudioChainComponent') {
@@ -1450,7 +1503,8 @@ const char prelude[] = R"JS(
                     // A head a script makes follows the first face until the script says otherwise.
                     if (type === 'Component.Head') D.things[made].faceIndex = 0;
                     info.components.push(made);
-                    if (type === 'Component.Camera' || type === 'Component.PostEffectVisual' || type === 'Component.Head')
+                    if (type === 'Component.Camera' || type === 'Component.PostEffectVisual' || type === 'Component.Head' ||
+                        type === 'Component.Image' || type === 'Component.MLComponent' || type === 'Component.RectangleSetter')
                         record('create', made, type, '', thing(uid));
                     return thing(made);
                 };
@@ -1840,28 +1894,57 @@ const char prelude[] = R"JS(
     // A model input or output described by name, shape and mode. Nothing is inferred here;
     // the description is kept and `build` hands back a placeholder with the name.
     function mlBuilder(isInput) {
-        var held = { name: '', shape: new vec3(1, 1, 1), mode: 0, texture: null };
+        var held = { name: '', shape: new vec3(1, 1, 1), mode: 0, texture: null, asTexture: false };
         return {
             setName: function (name) { held.name = String(name); return this; },
             setShape: function (shape) { held.shape = shape; return this; },
             setInputTexture: function (texture) { held.texture = texture; return this; },
             setMode: function (mode) { held.mode = mode; return this; },
-            setOutputMode: function (mode) { held.mode = mode; return this; },
+            setOutputMode: function (mode) { held.mode = mode; held.asTexture = !isInput && mode === 0; return this; },
             setInputMode: function (mode) { held.mode = mode; return this; },
+            setTransformer: function () { return this; },
+            setSampler: function () { return this; },
             build: function () {
                 // A placeholder carries a value: a template sets a condition on one
-                // (`inputPlaceholder1.data.set(...)`) before the component builds.
-                return { name: held.name, shape: held.shape, mode: held.mode, texture: held.texture, isInput: !!isInput,
-                         data: { set: function () {}, get: function () { return 0; } } };
+                // (`inputPlaceholder1.data.set(...)`) and reads the numbers a model gave from another.
+                // An input that is not a texture holds as many numbers as its shape says.
+                var shape = held.shape || {}, count = Math.round((+shape.x || 1) * (+shape.y || 1) * (+shape.z || 1));
+                return { name: held.name, shape: held.shape, mode: held.mode, texture: held.texture, isInput: !!isInput, asTexture: held.asTexture,
+                         data: new Float32Array(isInput && !held.texture && count > 0 && count <= 65536 ? count : 0) };
             }
         };
     }
+    // The numbers scripts gave the models they built, as JSON: {component: {input: [numbers]}}.
+    G.__lensModelInputs = function () {
+        var out = {};
+        Object.keys(builtModels).forEach(function (uid) {
+            var ml = builtModels[uid], given = {};
+            Object.keys(ml.inputs).forEach(function (name) {
+                var p = ml.inputs[name];
+                if (!p.texture && p.data && p.data.length) given[name] = Array.prototype.slice.call(p.data);
+            });
+            out[uid] = given;
+        });
+        return JSON.stringify(out);
+    };
+    // The numbers those models gave: {component: {output: [numbers]}}.
+    G.__lensModelOutputs = function (json) {
+        var given = JSON.parse(json);
+        Object.keys(given).forEach(function (uid) {
+            var ml = builtModels[uid];
+            if (!ml) return;
+            Object.keys(given[uid]).forEach(function (name) {
+                if (ml.outputs[name]) ml.outputs[name].data = new Float32Array(given[uid][name]);
+            });
+        });
+        return report();
+    };
     G.MachineLearning = { createModel: function () { return { load: function () {}, run: function () { return null; } }; },
                           InferenceMode: { CPU: 0, GPU: 1 }, ModelType: { NeuralNetwork: 0 },
                           FrameTiming: { Update: 0, OnRender: 1, OnDemand: 2 },
                           // The named values a model's inputs and outputs are described with.
                           InputMode: { Texture: 0, Float: 1, Int: 2, Bool: 3 },
-                          OutputMode: { Texture: 0, Float: 1, Int: 2, Bool: 3, Classification: 4 },
+                          OutputMode: { Texture: 0, Data: 1, Float: 1, Int: 2, Bool: 3, Classification: 4 },
                           // Descriptions of a model's inputs and outputs. Nothing is inferred here,
                           // so a builder keeps its names and settings and hands back a placeholder.
                           createInputBuilder: function () { return mlBuilder(true); },
@@ -2859,6 +2942,19 @@ bool LensScriptHost::start(const QJsonArray &records, const std::function<QByteA
                 thing.insert("height", size.height());
             }
         }
+        if (type == "Asset.MLAsset" && loadSource) {
+            // What the model gives, by name, as channels, rows and columns: a script that builds the
+            // model reads its numbers from arrays of those sizes.
+            const QString path = filePath(group(asset, "provider"));
+            dnn::Model model;
+            QString problem;
+            if (!path.isEmpty() && dnn::readModel(loadSource(path), model, problem)) {
+                QJsonObject outputs;
+                for (auto it = model.outputShapes.constBegin(); it != model.outputShapes.constEnd(); ++it)
+                    outputs.insert(QString::fromLatin1(it.key()), QJsonArray{it.value()[0], it.value()[1], it.value()[2]});
+                thing.insert("outputs", outputs);
+            }
+        }
         description.things.insert(uid, thing);
         if (type != "Asset.Material")
             continue;
@@ -2983,6 +3079,49 @@ bool LensScriptHost::setFaceExpressions(const QList<QHash<QString, double>> &wei
     duk_get_global_string(heap->context, "__lensExpressions");
     duk_push_lstring(heap->context, text.constData(), duk_size_t(text.size()));
     return collect(duk_pcall(heap->context, 1) == 0, error);
+}
+
+bool LensScriptHost::setModelOutputs(const QHash<QString, QHash<QString, QList<float>>> &outputs, QString &error)
+{
+    if (!heap->context || outputs.isEmpty())
+        return true;
+    QJsonObject json;
+    for (auto component = outputs.constBegin(); component != outputs.constEnd(); ++component) {
+        QJsonObject named;
+        for (auto it = component->constBegin(); it != component->constEnd(); ++it) {
+            QJsonArray values;
+            for (float value : it.value())
+                values.append(double(value));
+            named.insert(it.key(), values);
+        }
+        json.insert(component.key(), named);
+    }
+    const QByteArray text = QJsonDocument(json).toJson(QJsonDocument::Compact);
+    duk_get_global_string(heap->context, "__lensModelOutputs");
+    duk_push_lstring(heap->context, text.constData(), duk_size_t(text.size()));
+    return collect(duk_pcall(heap->context, 1) == 0, error);
+}
+
+QHash<QString, QHash<QString, QList<float>>> LensScriptHost::modelInputs()
+{
+    QHash<QString, QHash<QString, QList<float>>> inputs;
+    if (!heap->context)
+        return inputs;
+    duk_get_global_string(heap->context, "__lensModelInputs");
+    if (duk_pcall(heap->context, 0) == 0 && duk_is_string(heap->context, -1)) {
+        duk_size_t length = 0;
+        const char *text = duk_get_lstring(heap->context, -1, &length);
+        const QJsonObject json = QJsonDocument::fromJson(QByteArray(text, qsizetype(length))).object();
+        for (auto component = json.constBegin(); component != json.constEnd(); ++component) {
+            QHash<QString, QList<float>> named;
+            const QJsonObject given = component.value().toObject();
+            for (auto it = given.constBegin(); it != given.constEnd(); ++it)
+                named.insert(it.key(), numbers(it.value()));
+            inputs.insert(component.key(), named);
+        }
+    }
+    duk_pop(heap->context);
+    return inputs;
 }
 
 bool LensScriptHost::setFaces(const QList<QList<QPointF>> &faces, QString &error)
@@ -3248,6 +3387,27 @@ LensSceneWrites scriptSceneWrites(LensScriptResult &result)
             continue;
         }
         // A made texture's provider: a render target with its size, and the texture it starts from each frame.
+        if (write.kind == "property" && write.type == "Asset.Texture" && write.name == "control" && write.value.isObject() &&
+            write.value.toObject().value("type") == "Provider.ModelOutputTextureProvider") {
+            // A texture a model a script built fills: which component's, and which of its outputs.
+            const auto given = write.value.toObject();
+            writes.fields[write.target].insert("provider",
+                                               QJsonObject{{"children", QJsonArray{QJsonObject{{"name", "type"}, {"value", given.value("type")}},
+                                                                                   QJsonObject{{"name", "component"}, {"value", given.value("component")}},
+                                                                                   QJsonObject{{"name", "output"}, {"value", given.value("output")}}}}});
+            write.applied = true;
+            continue;
+        }
+        if (write.kind == "property" && write.type == "Component.MLComponent" && write.name == "build" && write.value.isObject()) {
+            writes.fields[write.target].insert("scriptBuild", QJsonObject{{"value", write.value}});
+            write.applied = true;
+            continue;
+        }
+        if (write.kind == "property" && write.type == "Component.RectangleSetter" && write.name == "cropTexture" && write.value.isObject()) {
+            writes.fields[write.target].insert("cropTexture", QJsonObject{{"children", uidNode("cropTexture", write.value.toObject().value("ref").toString()).value("children")}});
+            write.applied = true;
+            continue;
+        }
         if (write.kind == "property" && write.type == "Asset.Texture" && write.name == "control" && write.value.isObject()) {
             const auto given = write.value.toObject();
             const QString input = given.value("input").toString();

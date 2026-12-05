@@ -1,4 +1,5 @@
 #include "facetracker.h"
+#include "clientlandmarks.h"
 #include "facetrack.h"
 #include "pipehelper.h"
 #include <QtEndian>
@@ -30,7 +31,12 @@ struct FaceTracker::State {
         int lostFor = 0;       // frames since the model last saw the face; 0 while followed
         int seenAgain = 0;     // good frames in a row while lost
         std::vector<float> extra; // what the helper said besides the points (FaceTracker::meshExtras)
+        std::array<QPointF, 68> clientPoints; // the client's own landmarks of the last frame, when it gave any
+        bool clientFollows = false;
     };
+    ClientLandmarks client; // the original's landmark stage, when its file was given
+    QImage clientFrame;     // this frame in the client's grey
+    int clientLooks = 0, clientUnsure = 0;
     std::vector<MeshTrack> meshTracks;
     PipeHelper helper;
     PipeHelper finder; // tools/face_detector.py, when used
@@ -155,7 +161,40 @@ void FaceTracker::State::takeMesh(MeshTrack &track, const MeshPoints &mesh, bool
 {
     track.mesh = mesh;
     track.extra = lastExtra;
-    const auto all = facePointsFromMesh(mesh, meshModel);
+    auto all = facePointsFromMesh(mesh, meshModel);
+    // With the original's landmark stage the 68 points are its own: it looks at the face where
+    // it found it the frame before (a new face where our points have it, three looks to settle),
+    // and its points stand when it is as sure as the client asks (0.961). Under that it looks
+    // once more from our points, and failing that ours stand for this frame.
+    if (client.valid && !clientFrame.isNull()) {
+        std::array<QPointF, 68> ours, points;
+        std::copy_n(all.begin(), 68, ours.begin());
+        const bool carried = !fresh && track.clientFollows;
+        points = carried ? track.clientPoints : ours;
+        double confidence = 0;
+        QString error;
+        bool ok = true;
+        for (int look = 0; ok && look < (carried ? 1 : 3); ++look)
+            ok = clientLandmarkStep(client, clientFrame, clientShape(client, points), points, confidence, error);
+        if (ok && confidence < 0.961 && carried) {
+            points = ours;
+            for (int look = 0; ok && look < 3; ++look)
+                ok = clientLandmarkStep(client, clientFrame, clientShape(client, points), points, confidence, error);
+        }
+        ++clientLooks;
+        track.clientFollows = ok && confidence >= 0.961;
+        if (track.clientFollows) {
+            track.clientPoints = points;
+            std::copy(points.begin(), points.end(), all.begin());
+            static const bool ownForehead = qEnvironmentVariable("SNAPCAM_FOREHEAD") == "own";
+            if (!ownForehead) {
+                const auto forehead = clientForehead(points);
+                std::copy(forehead.begin(), forehead.end(), all.begin() + 68);
+            }
+        } else {
+            ++clientUnsure;
+        }
+    }
     Landmarks raw;
     std::copy_n(all.begin(), 68, raw.begin());
     if (fresh) {
@@ -199,6 +238,7 @@ std::vector<dlib::rectangle> FaceTracker::State::searchBoxes(const QImage &grayI
 // to keep a face, only to find it.
 QList<FacePoints> FaceTracker::State::locateMesh(const QImage &frame, const QImage &grayImage, int searchWidth, int number)
 {
+    clientFrame = client.valid ? clientGray(frame) : QImage();
     const int side = helper.header().at(0);
     const QImage rgb = frame.convertToFormat(QImage::Format_RGB888);
     const int w = rgb.width(), h = rgb.height();
@@ -652,6 +692,23 @@ QList<QList<float>> FaceTracker::meshExtras() const
                 faces.append(QList<float>(track.extra.begin(), track.extra.end()));
 #endif
     return faces;
+}
+
+bool FaceTracker::useClientLandmarks(const QByteArray &file, QString &error)
+{
+#ifdef SNAPCAM_DLIB
+    if (!state)
+        state = std::make_unique<State>();
+    if (file.isEmpty()) {
+        state->client = {};
+        return true;
+    }
+    return readClientLandmarks(file, state->client, error);
+#else
+    Q_UNUSED(file);
+    error = QStringLiteral("Face tracking is not built in.");
+    return false;
+#endif
 }
 
 void FaceTracker::useFaceDetector(const QString &program, const QStringList &arguments)

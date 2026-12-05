@@ -1,8 +1,8 @@
 QT += concurrent network quick quickcontrols2 multimedia
 CONFIG += c++17
 TARGET = snapkam
-SOURCES += src/winglighting.cpp src/main.cpp src/lensrenderer.cpp src/colorlut.cpp src/lensarchive.cpp src/lensframe.cpp src/facemesh.cpp src/headmesh.cpp src/headpose.cpp src/facewarp.cpp src/headmeshload.cpp src/eyemesh.cpp src/facetracker.cpp src/scenerecords.cpp src/prefabrecords.cpp src/retouch.cpp
-HEADERS += src/winglighting.h src/renderrows.h src/lensrenderer.h src/colorlut.h src/lensarchive.h src/lensframe.h src/facemesh.h src/facewarp.h src/headmesh.h src/eyemesh.h src/headpose.h src/sceneaccess.h src/facetracker.h src/scenerecords.h src/prefabrecords.h src/retouch.h
+SOURCES += src/winglighting.cpp src/main.cpp src/lensrenderer.cpp src/colorlut.cpp src/lensarchive.cpp src/lensframe.cpp src/facemesh.cpp src/headmesh.cpp src/headpose.cpp src/headregressor.cpp src/facewarp.cpp src/headmeshload.cpp src/eyemesh.cpp src/facetracker.cpp src/scenerecords.cpp src/prefabrecords.cpp src/retouch.cpp
+HEADERS += src/winglighting.h src/renderrows.h src/lensrenderer.h src/colorlut.h src/lensarchive.h src/lensframe.h src/facemesh.h src/facewarp.h src/headmesh.h src/eyemesh.h src/headpose.h src/headregressor.h src/sceneaccess.h src/facetracker.h src/scenerecords.h src/prefabrecords.h src/retouch.h
 RESOURCES += src/resources.qrc
 SOURCES += src/lenslink.cpp src/lensmanager.cpp src/effectstage.cpp src/platformpaths.cpp src/resourcefetch.cpp
 HEADERS += src/lenslink.h src/lensmanager.h src/effectstage.h src/platformpaths.h src/resourcefetch.h

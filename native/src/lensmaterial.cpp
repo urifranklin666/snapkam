@@ -400,6 +400,12 @@ bool resolveTexture(const QByteArray &zip, const Assets &assets, const QJsonArra
             texture.segmentationFeather = float(field(provider, "featherSharpness").value("value").toDouble(0.5));
         return true;
     }
+    // What a model a script built gives as a picture: supplied by the renderer under this name
+    // (see LensDrawList::models).
+    if (type == "Provider.ModelOutputTextureProvider") {
+        texture.segmentation = QStringLiteral("supplied:model %1 %2").arg(value(provider, "component"), value(provider, "output"));
+        return true;
+    }
     // The camera picture cut to a face: the renderer supplies it too, under a name of its own
     // (see LensDrawList::faceTextures).
     if (type == "Provider.FaceTextureProvider") {
@@ -1785,7 +1791,20 @@ void collectImages(const QByteArray &zip, const Assets &assets, const QJsonArray
                 effect.flipX = field(component, "flipX").value("value").toBool(false);
                 effect.flipY = field(component, "flipY").value("value").toBool(false);
                 effect.problem = problem;
-                const int stretch = field(component, "stretchMode").value("value").toInt(0);
+                // A RectangleSetter beside it with a face's crop texture lays the rectangle over that crop.
+                for (const auto &otherEntry : group(object, "components")) {
+                    const auto other = otherEntry.toObject().value("children").toArray();
+                    if (value(other, "type") != "Component.RectangleSetter" || !field(other, "isenabled").value("value").toBool(true))
+                        continue;
+                    const auto cropProvider = group(assets.byUid.value(value(group(other, "cropTexture"), "uid")), "provider");
+                    if (value(cropProvider, "type") != "Provider.FaceCropTextureProvider")
+                        continue;
+                    effect.cropFace = field(cropProvider, "faceIndex").value("value").toInt(0);
+                    effect.cropScale = field(cropProvider, "textureScale").value("value").toArray().at(0).toDouble(1.25);
+                    effect.cropMouthWeight = field(cropProvider, "ahqFCMW").value("value").toDouble(0.1);
+                }
+                // Laid over a crop square, the picture fills the square whatever the mode.
+                const int stretch = effect.cropFace >= 0 ? 2 : field(component, "stretchMode").value("value").toInt(0);
                 for (const auto &passEntry : group(material, "passes")) {
                     if (!effect.problem.isEmpty())
                         break;
@@ -2547,6 +2566,55 @@ bool resolveLensDraws(const QByteArray &zip, LensDrawList &draws, QString &error
                    &draws.lights, &draws.cameras, &draws.rig, &draws.eyeColorEffects, writes, &draws.heads) ||
         !buildRenderPlan(records, draws.plan, error))
         return false;
+    // Models scripts built.
+    {
+        QHash<QString, QJsonArray> assetsByUid;
+        for (const auto &asset : group(records, "assets")) {
+            const auto fields = asset.toObject().value("children").toArray();
+            assetsByUid.insert(value(fields, "uid"), fields);
+        }
+        const std::function<void(const QJsonArray &, bool)> look = [&](const QJsonArray &objects, bool shown) {
+            for (const auto &entry : objects) {
+                const auto object = entry.toObject().value("children").toArray();
+                const QString objectUid = value(object, "uid");
+                const bool objectOn = shown && enabled.value(objectUid, field(object, "isuserenabled").value("value").toBool(true));
+                for (const auto &componentEntry : group(object, "components")) {
+                    const auto component = componentEntry.toObject().value("children").toArray();
+                    const QJsonObject built = field(component, "scriptBuild").value("value").toObject();
+                    const QString uid = value(component, "uid");
+                    if (value(component, "type") != "Component.MLComponent" || built.isEmpty() || !objectOn ||
+                        !enabled.value(uid, field(component, "isenabled").value("value").toBool(true)))
+                        continue;
+                    LensDrawList::Model model;
+                    model.component = uid;
+                    model.file = filePath(group(assetsByUid.value(built.value("model").toString()), "provider"));
+                    for (const auto &inputEntry : built.value("inputs").toArray()) {
+                        const QJsonObject given = inputEntry.toObject();
+                        LensDrawList::Model::Input input;
+                        input.name = given.value("name").toString();
+                        const auto provider = group(assetsByUid.value(given.value("texture").toString()), "provider");
+                        if (value(provider, "type") == "Provider.FaceCropTextureProvider") {
+                            input.crop = true;
+                            input.face = field(provider, "faceIndex").value("value").toInt(0);
+                            input.scale = field(provider, "textureScale").value("value").toArray().at(0).toDouble(1.25);
+                            input.mouthWeight = field(provider, "ahqFCMW").value("value").toDouble(0.1);
+                        }
+                        model.inputs.append(input);
+                    }
+                    for (const auto &outputEntry : built.value("outputs").toArray()) {
+                        const QJsonObject given = outputEntry.toObject();
+                        const QString name = given.value("name").toString();
+                        model.outputs.append({name, given.value("texture").toString().isEmpty() ? QString()
+                                                                                              : QStringLiteral("supplied:model %1 %2").arg(uid, name)});
+                    }
+                    if (!model.file.isEmpty())
+                        draws.models.append(model);
+                }
+                look(group(object, "children"), objectOn);
+            }
+        };
+        look(group(records, "sceneobjects"), true);
+    }
     QString hairModelUid;
     for (const auto &asset : group(records, "assets")) {
         const auto fields = asset.toObject().value("children").toArray();
