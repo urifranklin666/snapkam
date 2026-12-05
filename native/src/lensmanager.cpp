@@ -101,6 +101,21 @@ CatalogImport importIntoLensCatalog(const QString &link, const QDir &library)
     return storeInLensCatalog(archive, name, entry, unlock, library);
 }
 
+CatalogImport importJakuIntoLensCatalog(const QJsonObject &listing, const QDir &library)
+{
+    const auto id = listing.value("id").toString();
+    if (id.isEmpty())
+        return {false, QObject::tr("That Lens has no id.")};
+    const QString name = listing.value("name").toString().isEmpty() ? id : listing.value("name").toString();
+    QString error;
+    QJsonObject entry, unlock;
+    const auto archive = downloadJakuLens(id, name, listing.value("creator").toString(),
+                                          listing.value("deeplink").toString(), error, &entry, &unlock);
+    if (archive.isEmpty())
+        return {false, error};
+    return storeInLensCatalog(archive, name, entry, unlock, library);
+}
+
 CatalogImport importFileIntoLensCatalog(const QString &path, const QDir &library)
 {
     // A project folder from the Lens studio (project.json beside lens.asset), or an archive by itself.

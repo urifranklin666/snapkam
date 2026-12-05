@@ -55,6 +55,10 @@ CatalogImport importIntoLensCatalog(const QString &link, const QDir &library);
 // The same for a Lens on this computer: a Lens studio project folder (lens.asset, with its
 // name in project.json) or a Lens archive. Importing the same project again replaces it.
 CatalogImport importFileIntoLensCatalog(const QString &path, const QDir &library);
+// The same for a Lens from Jaku's Discover search: its listing gives the id,
+// name, creator and deeplink, and the package comes from the archive's unlock
+// endpoint.
+CatalogImport importJakuIntoLensCatalog(const QJsonObject &listing, const QDir &library);
 // Works out an imported Lens's kinds and draws its preview picture, with the project's
 // tools (tools/lens_tags.py, tools/lens_thumbnails.py), so the browser can show and sort
 // it. Waits for them (some seconds). Returns false when the tools are not there or fail;

@@ -18,6 +18,7 @@
 #include "effectstage.h"
 #include "platformpaths.h"
 #include "resourcefetch.h"
+#include "lensdiscover.h"
 #include <QDesktopServices>
 #include <QFileSystemWatcher>
 #include "lensarchive.h"
@@ -102,6 +103,9 @@ class CameraController : public QObject
     // tools/lens_tags.py: mask, 3d, warp, eyes, overlay, filter) and complete (false when the
     // engine is known to skip part of it).
     Q_PROPERTY(QVariantList lenses READ lenses NOTIFY lensesChanged)
+    // Jaku's Lens archive for the Discover page: search, shelves and their
+    // Lenses, and previews (see lensdiscover.h).
+    Q_PROPERTY(LensDiscover *discover READ discover CONSTANT)
     // IDs of the starred Lenses, and of those used lately, the latest first.
     Q_PROPERTY(QStringList favoriteIds READ favoriteIds NOTIFY marksChanged)
     Q_PROPERTY(QStringList recentIds READ recentIds NOTIFY marksChanged)
@@ -170,6 +174,7 @@ public:
             pendingName.clear();
             emit importChanged();
         });
+        discoverEngine = new LensDiscover(this);
         readCatalog();
         // A Lens given on the command line is shown by its catalog name and marked in the browser.
         if (!archive.isEmpty()) {
@@ -549,6 +554,45 @@ public:
 #endif
 
     Q_INVOKABLE void attach(QVideoSink *sink) { preview = sink; }
+
+    LensDiscover *discover() const { return discoverEngine; }
+
+    // Imports a Lens shown by the Discover page: Jaku's listing names it, and
+    // the archive's unlock endpoint gives the package.
+    Q_INVOKABLE void importJakuLens(const QVariantMap &lens)
+    {
+        if (importPending)
+            return;
+        const QString id = lens.value("id").toString();
+        if (id.isEmpty()) {
+            importStatus = tr("That Lens has no id.");
+            emit importChanged();
+            return;
+        }
+        importPending = true;
+        importStatus = tr("Importing %1…").arg(lens.value("name").toString());
+        emit importChanged();
+        const QJsonObject listing = QJsonObject::fromVariantMap(lens);
+        imported.setFuture(QtConcurrent::run(
+            [listing, size = renderer->frameSize(), faceModel = faceModel, coreResources = coreResources] {
+                LensImport result;
+                const auto added = importJakuIntoLensCatalog(listing, QDir(Paths::userRuntime() + "/ravenous-catalog"));
+                if (!added.success) {
+                    result.error = added.message;
+                    return result;
+                }
+                describeCatalogLens(QDir(Paths::installRoot()), added.id);
+                result.name = added.name;
+                result.path = added.path;
+                auto candidate = std::make_shared<LensRenderer>(size);
+                if (!candidate->loadArchive(added.path, result.error, faceModel, coreResources)) {
+                    result.error = QObject::tr("Imported %1, but SnapKam could not load it. %2").arg(added.name, result.error);
+                    return result;
+                }
+                result.renderer = candidate;
+                return result;
+            }));
+    }
 
     Q_INVOKABLE void importLens(const QUrl &url)
     {
@@ -969,6 +1013,7 @@ private:
     QString effectStatus, userEffects;
     QFileSystemWatcher effectWatch;
     std::shared_ptr<LensRenderer> renderer;
+    LensDiscover *discoverEngine = nullptr;
     QString activeLens, importStatus;
     QString activePath, pendingPath, pendingName;
     QVariantList catalog;

@@ -96,21 +96,16 @@ QUrl snapchatLensPage(const QUrl &shareLink)
     return QUrl(QStringLiteral("https://www.snapchat.com/lens/") + uuid.toLower());
 }
 
-QByteArray downloadLensArchive(const QUrl &page, QString &name, QString &error,
-    QJsonObject *catalogEntry, QJsonObject *unlockRecord)
+namespace {
+// The signed package for a Lens id, from Jaku's unlock endpoint. `info` is the
+// Snapchat page's lensDisplayInfo when the id came from a share link (its
+// lensResource is the fallback for an archive that keeps an older package);
+// `creator` and `deeplink` go into the catalog entry. A Discover listing has
+// neither a page nor a `info`.
+QByteArray downloadPackage(QNetworkAccessManager &network, const QString &id, const QJsonObject &info,
+                           const QString &name, const QString &creator, const QString &deeplink, const QUrl &page,
+                           QString &error, QJsonObject *catalogEntry, QJsonObject *unlockRecord)
 {
-    QNetworkAccessManager network;
-    const auto info = lensInfo(get(network, QNetworkRequest(page), 2 * 1024 * 1024));
-    const auto id = info.value("lensId").toString();
-    static const QRegularExpression digits(QStringLiteral("\\A[0-9]{1,20}\\z"));
-    if (!digits.match(id).hasMatch() || info.value("scannableUuid").toString().compare(
-            page.path().section('/', -1), Qt::CaseInsensitive) != 0) {
-        error = QCoreApplication::translate("LensLink", "Could not identify the Lens on Snapchat.");
-        return {};
-    }
-    name = info.value("lensName").toString();
-    if (name.isEmpty())
-        name = id;
     QUrl unlock(QStringLiteral("https://snapchatreverse.jaku.tv/vc/v1/explorer/unlock"));
     QUrlQuery query;
     query.addQueryItem("uid", id);
@@ -132,7 +127,7 @@ QByteArray downloadLensArchive(const QUrl &page, QString &name, QString &error,
         // snapshot. The native renderer still expects a ZIP compatible with its loader.
         if (unlockRecord) {
             auto resource = info.value("lensResource").toObject();
-            if (resource.isEmpty())
+            if (resource.isEmpty() && !page.isEmpty())
                 resource = archivedLensResource(network, page.path().section('/', -1), id);
             const QUrl candidate(resource.value("archiveLink").toString());
             const auto signature = resource.value("signature").toString();
@@ -162,11 +157,37 @@ QByteArray downloadLensArchive(const QUrl &page, QString &name, QString &error,
     if (catalogEntry) {
         *catalogEntry = {
             {"unlockable_id", id}, {"lens_name", name}, {"lens_status", "Live"},
-            {"user_display_name", info.value("lensCreatorDisplayName")},
-            {"deeplink", info.value("unlockUrl")},
+            {"user_display_name", creator}, {"deeplink", deeplink},
         };
     }
     if (unlockRecord)
         *unlockRecord = metadata;
     return data;
+}
+} // namespace
+
+QByteArray downloadLensArchive(const QUrl &page, QString &name, QString &error,
+    QJsonObject *catalogEntry, QJsonObject *unlockRecord)
+{
+    QNetworkAccessManager network;
+    const auto info = lensInfo(get(network, QNetworkRequest(page), 2 * 1024 * 1024));
+    const auto id = info.value("lensId").toString();
+    static const QRegularExpression digits(QStringLiteral("\\A[0-9]{1,20}\\z"));
+    if (!digits.match(id).hasMatch() || info.value("scannableUuid").toString().compare(
+            page.path().section('/', -1), Qt::CaseInsensitive) != 0) {
+        error = QCoreApplication::translate("LensLink", "Could not identify the Lens on Snapchat.");
+        return {};
+    }
+    name = info.value("lensName").toString();
+    if (name.isEmpty())
+        name = id;
+    return downloadPackage(network, id, info, name, info.value("lensCreatorDisplayName").toString(),
+                           info.value("unlockUrl").toString(), page, error, catalogEntry, unlockRecord);
+}
+
+QByteArray downloadJakuLens(const QString &id, const QString &name, const QString &creator, const QString &deeplink,
+    QString &error, QJsonObject *catalogEntry, QJsonObject *unlockRecord)
+{
+    QNetworkAccessManager network;
+    return downloadPackage(network, id, QJsonObject(), name, creator, deeplink, QUrl(), error, catalogEntry, unlockRecord);
 }

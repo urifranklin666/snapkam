@@ -89,9 +89,18 @@ ApplicationWindow {
     readonly property var recentLenses: byIds(backend.recentIds)
     readonly property var currentLens: backend.lenses.find(lens => lens.path === backend.lensPath)
     readonly property bool currentFavorite: currentLens !== undefined && backend.favoriteIds.indexOf(currentLens.id) >= 0
-    readonly property bool searching: query.length > 0
+    readonly property bool searching: query.length > 0 && tab !== "discover"
+    // Discover: Jaku's Lens archive, searched instead of the local catalog.
+    readonly property bool discovering: tab === "discover"
+    property bool discoverStarted: false
+    property var previewLens: null
     readonly property bool atHome: tab === "home" && !searching
     readonly property bool atEffects: tab === "effects" && !searching
+    onTabChanged: if (tab === "discover" && !discoverStarted) {
+        discoverStarted = true
+        backend.discover.loadCategories()
+        backend.discover.top()
+    }
     readonly property var wheres: [qsTr("Everything"), qsTr("Person"), qsTr("Background")]
     readonly property var shownLenses: {
         if (searching)
@@ -922,14 +931,21 @@ ApplicationWindow {
                             clip: true
                             selectByMouse: true
                             Accessible.name: hint.text
-                            Keys.onEscapePressed: { text = ""; focus = false }
-                            // Enter wears the first Lens found; Down goes into the results.
-                            Keys.onReturnPressed: if (window.searching && window.shownLenses.length > 0) window.wear(window.shownLenses[0])
-                            Keys.onDownPressed: if (!window.atHome && grid.count > 0) grid.forceActiveFocus()
+                            Keys.onEscapePressed: { text = ""; focus = false; if (window.discovering) backend.discover.top() }
+                            // Enter wears the first Lens found, or searches Jaku's archive; Down goes into the results.
+                            Keys.onReturnPressed: {
+                                if (window.discovering) backend.discover.search(text)
+                                else if (window.searching && window.shownLenses.length > 0) window.wear(window.shownLenses[0])
+                            }
+                            Keys.onDownPressed: {
+                                if (window.discovering && discoverGrid.count > 0) discoverGrid.forceActiveFocus()
+                                else if (!window.atHome && grid.count > 0) grid.forceActiveFocus()
+                            }
+                            onTextChanged: if (window.discovering) discoverTyping.restart()
                             Label {
                                 id: hint
                                 visible: search.text.length === 0
-                                text: qsTr("Search %1 Lenses").arg(window.offered.length)
+                                text: window.discovering ? qsTr("Search Jaku's Lens archive") : qsTr("Search %1 Lenses").arg(window.offered.length)
                                 font.pixelSize: 14
                                 color: window.quiet
                             }
@@ -943,7 +959,7 @@ ApplicationWindow {
                             width: visible ? 32 : 8
                             height: 32
                             text: "✕"
-                            onClicked: search.text = ""
+                            onClicked: { search.text = ""; if (window.discovering) backend.discover.top() }
                             Accessible.name: qsTr("Clear the search")
                         }
                     }
@@ -961,21 +977,39 @@ ApplicationWindow {
                     }
                 }
 
+                Timer {
+                    id: discoverTyping
+                    interval: 500
+                    repeat: false
+                    onTriggered: if (window.discovering) {
+                        if (search.text.trim().length > 0) backend.discover.search(search.text)
+                        else backend.discover.top()
+                    }
+                }
+
                 // Where to look: a line under the place in use slides between them.
                 Item {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 34
                     visible: !window.searching
+                    Flickable {
+                        id: tabStrip
+                        width: parent.width
+                        height: 34
+                        contentWidth: Math.max(width, tabs.x + tabs.width)
+                        clip: true
+                        flickableDirection: Flickable.HorizontalFlick
                     Row {
                         id: tabs
                         x: 4
-                        spacing: parent.width >= 360 ? 20 : 12
+                        spacing: window.width >= 360 ? 20 : 12
                         Repeater {
                             model: [
                                 { key: "home", label: qsTr("Home"), count: "" },
                                 { key: "favorites", label: qsTr("Favorites"), count: window.favoriteLenses.length > 0 ? String(window.favoriteLenses.length) : "" },
                                 { key: "effects", label: qsTr("Effects"), count: "" },
-                                { key: "all", label: qsTr("All Lenses"), count: String(window.offered.length) }
+                                { key: "all", label: qsTr("All Lenses"), count: String(window.offered.length) },
+                                { key: "discover", label: qsTr("Discover"), count: "" }
                             ]
                             AbstractButton {
                                 id: tabButton
@@ -1011,11 +1045,12 @@ ApplicationWindow {
                             }
                         }
                     }
+                    }
                     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: window.line }
                     Rectangle {
-                        readonly property Item under: tabs.children[["home", "favorites", "effects", "all"].indexOf(window.tab)] || null
+                        readonly property Item under: tabs.children[["home", "favorites", "effects", "all", "discover"].indexOf(window.tab)] || null
                         anchors.bottom: parent.bottom
-                        x: under ? tabs.x + under.x : 0
+                        x: under ? tabStrip.contentX + tabs.x + under.x : 0
                         width: under ? under.width : 0
                         height: 2
                         radius: 1
@@ -1039,6 +1074,26 @@ ApplicationWindow {
                             count: String(window.kindCounts[modelData.key] || 0)
                             selected: window.kind === modelData.key
                             onClicked: window.kind = modelData.key
+                        }
+                    }
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    visible: window.discovering
+                    spacing: 6
+                    Chip {
+                        text: qsTr("Popular")
+                        selected: backend.discover.shelf === ""
+                        onClicked: backend.discover.top()
+                    }
+                    Repeater {
+                        model: backend.discover.categories.filter(shelf => shelf.count > 0)
+                        Chip {
+                            required property var modelData
+                            text: modelData.title
+                            selected: backend.discover.shelf === modelData.id
+                            onClicked: backend.discover.category(modelData.id)
                         }
                     }
                 }
@@ -1529,7 +1584,132 @@ ApplicationWindow {
                 }
 
                 ColumnLayout {
-                    visible: !window.atHome && !window.atEffects
+                    visible: window.discovering
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 4
+                    Label {
+                        Layout.fillWidth: true
+                        visible: backend.discover.status.length > 0
+                        leftPadding: 4
+                        text: backend.discover.status
+                        font.pixelSize: 12
+                        color: window.quiet
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        visible: backend.importStatus.length > 0
+                        leftPadding: 4
+                        wrapMode: Text.Wrap
+                        text: backend.importStatus
+                        font.pixelSize: 12
+                        color: window.quiet
+                    }
+                    GridView {
+                        id: discoverGrid
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        cellWidth: Math.floor(width / (width >= 330 ? 3 : 2))
+                        cellHeight: cellWidth + 34
+                        model: backend.discover.results
+                        cacheBuffer: 600
+                        activeFocusOnTab: true
+                        keyNavigationEnabled: true
+                        highlight: null
+                        onActiveFocusChanged: if (activeFocus && currentIndex < 0 && count > 0) currentIndex = 0
+                        Keys.onReturnPressed: if (currentIndex >= 0) {
+                            window.previewLens = backend.discover.results[currentIndex]
+                            lensPreview.open()
+                        }
+                        Keys.onEscapePressed: search.forceActiveFocus()
+                        ScrollBar.vertical: ScrollBar {}
+                        delegate: Item {
+                            required property var modelData
+                            width: discoverGrid.cellWidth
+                            height: discoverGrid.cellHeight
+                            Accessible.role: Accessible.Button
+                            Accessible.name: modelData.name
+                            Item {
+                                id: discoverTile
+                                x: 4
+                                y: 4
+                                width: parent.width - 8
+                                height: width
+                                // The archive's own picture, with the Lens's icon behind it
+                                // when that picture is missing.
+                                Image {
+                                    anchors.fill: parent
+                                    source: modelData.icon.length > 0 ? modelData.icon : modelData.poster
+                                    asynchronous: true
+                                    sourceSize.width: 360
+                                    fillMode: Image.PreserveAspectCrop
+                                    cache: true
+                                }
+                                Image {
+                                    anchors.fill: parent
+                                    source: modelData.poster
+                                    asynchronous: true
+                                    sourceSize.width: 360
+                                    fillMode: Image.PreserveAspectCrop
+                                    cache: true
+                                    visible: status === Image.Ready
+                                }
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: 12
+                                    color: "transparent"
+                                    border.width: discoverHover.hovered || (discoverGrid.activeFocus && GridView.isCurrentItem) ? 2 : 1
+                                    border.color: discoverHover.hovered ? Qt.alpha(window.ink, 0.5) : Qt.alpha(window.ink, 0.08)
+                                }
+                                Rectangle {
+                                    visible: modelData.video !== ""
+                                    anchors.right: parent.right
+                                    anchors.bottom: parent.bottom
+                                    anchors.margins: 6
+                                    width: 24
+                                    height: 24
+                                    radius: 12
+                                    color: "#a6101114"
+                                    Label { anchors.centerIn: parent; text: "▶"; font.pixelSize: 11; color: "white" }
+                                }
+                                HoverHandler { id: discoverHover }
+                                TapHandler { onTapped: { window.previewLens = modelData; lensPreview.open() } }
+                            }
+                            Label {
+                                x: 6
+                                y: discoverTile.y + discoverTile.height + 2
+                                width: parent.width - 12
+                                text: modelData.name
+                                elide: Text.ElideRight
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                                color: window.ink
+                            }
+                            Label {
+                                x: 6
+                                y: discoverTile.y + discoverTile.height + 16
+                                width: parent.width - 12
+                                text: modelData.creator
+                                elide: Text.ElideRight
+                                font.pixelSize: 11
+                                color: window.quiet
+                            }
+                        }
+                        Label {
+                            anchors.centerIn: parent
+                            visible: discoverGrid.count === 0
+                            width: parent.width - 40
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            color: window.quiet
+                            text: backend.discover.busy ? qsTr("Looking…") : qsTr("Search Jaku's Lens archive for a Lens, or pick a shelf.")
+                        }
+                    }
+                }
+
+                ColumnLayout {
+                    visible: !window.atHome && !window.atEffects && !window.discovering
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     spacing: 4
@@ -1576,6 +1756,76 @@ ApplicationWindow {
                                   : window.tab === "favorites" ? qsTr("No favorites yet. Star a Lens to keep it here.")
                                   : qsTr("No Lenses of this kind.")
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: lensPreview
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(460, window.width - 48)
+        padding: 0
+        property var lens: window.previewLens
+        background: Rectangle { color: window.panel; radius: 16; border.width: 1; border.color: window.line }
+        contentItem: ColumnLayout {
+            spacing: 0
+            Item {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(width * 9 / 16)
+                Image {
+                    anchors.fill: parent
+                    source: lensPreview.lens ? (lensPreview.lens.icon.length > 0 ? lensPreview.lens.icon : lensPreview.lens.poster) : ""
+                    asynchronous: true
+                    fillMode: Image.PreserveAspectCrop
+                }
+                Image {
+                    anchors.fill: parent
+                    source: lensPreview.lens ? lensPreview.lens.poster : ""
+                    asynchronous: true
+                    fillMode: Image.PreserveAspectCrop
+                    visible: status === Image.Ready
+                }
+            }
+            ColumnLayout {
+                Layout.margins: 14
+                spacing: 6
+                Label {
+                    Layout.fillWidth: true
+                    text: lensPreview.lens ? lensPreview.lens.name : ""
+                    elide: Text.ElideRight
+                    font.pixelSize: 17
+                    font.weight: Font.DemiBold
+                    color: window.ink
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: lensPreview.lens ? lensPreview.lens.creator : ""
+                    elide: Text.ElideRight
+                    color: window.quiet
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("From Snapchat's Lens archive, through Jaku.")
+                    font.pixelSize: 11
+                    color: window.quiet
+                }
+                RowLayout {
+                    spacing: 8
+                    Button {
+                        text: qsTr("Import")
+                        highlighted: true
+                        enabled: !backend.importing && lensPreview.lens !== null
+                        onClicked: {
+                            backend.importJakuLens(lensPreview.lens)
+                            lensPreview.close()
+                        }
+                    }
+                    Button {
+                        text: qsTr("Close")
+                        onClicked: lensPreview.close()
                     }
                 }
             }
@@ -1667,5 +1917,10 @@ ApplicationWindow {
         shuffle()
         if (startTab !== "")
             window.tab = startTab
+        if (window.tab === "discover" && !window.discoverStarted) {
+            window.discoverStarted = true
+            backend.discover.loadCategories()
+            backend.discover.top()
+        }
     }
 }
