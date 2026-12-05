@@ -115,9 +115,9 @@ class CameraController : public QObject
     Q_PROPERTY(QString outputDevice READ outputDevice WRITE setOutputDevice NOTIFY outputDevicesChanged)
     // True on Windows, where the virtual camera is the SnapKam camera the installer registered.
     Q_PROPERTY(bool windowsCamera READ windowsCamera CONSTANT)
-    // Snap's resource files, which Lenses need (tools/fetch_snap_resources.py): whether they
-    // are here, whether the download runs, what it is doing, and how far it is (0 to 1,
-    // negative when not known).
+    // The face model, and Snap's resource files where the program has no own (tools/
+    // fetch_snap_resources.py): whether they are here, whether the download runs, what it
+    // is doing, and how far it is (0 to 1, negative when not known).
     Q_PROPERTY(bool lensResourcesReady READ lensResourcesReady NOTIFY resourcesChanged)
     Q_PROPERTY(bool fetchingResources READ fetchingResources NOTIFY resourcesChanged)
     Q_PROPERTY(QString resourceStatus MEMBER resourceStatus NOTIFY resourcesChanged)
@@ -323,17 +323,21 @@ public:
         return ::lensResourcesReady(Paths::coreResources(coreResources), Paths::faceModel(faceModel), tracksFaces);
     }
     bool fetchingResources() const { return resourceFetch.state() != QProcess::NotRunning; }
-    // Downloads Snap's resource files and the face model into the user runtime.
+    // Downloads the face model into the user runtime, and Snap's resource files only where the
+    // program has no own resources of its own.
     Q_INVOKABLE void fetchLensResources()
     {
         if (fetchingResources())
             return;
+        const bool ownResources = QDir(Paths::coreResources(coreResources)).exists("scenarium");
         QStringList arguments{Paths::toolPath("fetch_snap_resources.py"), "--runtime", Paths::userRuntime()};
+        if (ownResources)
+            arguments << "--no-snap-bundle";
         // The installer ships innoextract beside the program; elsewhere it comes from the system.
         const QString innoextract = QDir(Paths::appDir()).filePath("innoextract.exe");
         if (QFile::exists(innoextract))
             arguments << "--innoextract" << innoextract;
-        resourceStatus = tr("Looking for Snap Camera 1.21.0…");
+        resourceStatus = ownResources ? tr("Downloading the face model…") : tr("Looking for Snap Camera 1.21.0…");
         resourceProgress = -1;
         resourceFailed = false;
         resourceFetch.start(Paths::systemPython(), arguments);

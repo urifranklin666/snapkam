@@ -209,13 +209,13 @@ class FetchTest(unittest.TestCase):
         self.assertFalse(model.exists())
         self.assertEqual(self.leftovers(runtime), [])
 
-    def run_main(self, runtime):
+    def run_main(self, runtime, extra=()):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = fetch.main(['--runtime', str(runtime), '--search-url', self.search, '--metadata-url', self.metadata,
                                '--download-url', self.download_url, '--dlib-url', self.dlib,
                                '--innoextract', self.innoextract[1], '--innoextract-python', self.innoextract[0],
-                               '--sources', str(self.root / 'no-sources.txt')])
+                               '--sources', str(self.root / 'no-sources.txt'), *extra])
         return code, out.getvalue().splitlines()
 
     def test_main_prints_protocol(self):
@@ -228,6 +228,17 @@ class FetchTest(unittest.TestCase):
         self.assertTrue(any(line.startswith('progress face-model ') for line in lines))
         self.assertTrue((runtime / 'app' / 'CoreResources.bundle' / 'scenarium').is_dir())
         self.assertTrue((runtime / 'face-deps' / 'shape_predictor_68_face_landmarks.dat').is_file())
+        self.assertEqual(self.leftovers(runtime), [])
+
+    def test_no_snap_bundle_fetches_only_the_face_model(self):
+        runtime = self.root / 'runtime'
+        code, lines = self.run_main(runtime, extra=['--no-snap-bundle'])
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-1], 'done')
+        self.assertFalse(any(line.startswith('progress installer ') or line.startswith('progress extract ') for line in lines))
+        self.assertTrue(any(line.startswith('progress face-model-only ') for line in lines))
+        self.assertFalse((runtime / 'app').exists(), 'nothing of Snap\'s is fetched')
+        self.assertTrue((runtime / 'face-deps' / fetch.FACE_MODEL_NAME).is_file())
         self.assertEqual(self.leftovers(runtime), [])
 
     def test_main_reports_a_missing_installer(self):

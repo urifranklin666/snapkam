@@ -47,6 +47,11 @@ ResourceUpdate readResourceLine(const QString &line)
         update.fraction = share < 0 ? -1 : 0.85 + 0.15 * share;
         update.text = share < 0 ? QObject::tr("Downloading the face model…")
                                 : QObject::tr("Downloading the face model… %1%").arg(qRound(share * 100));
+    } else if (parts[1] == "face-model-only") {
+        // The program has its own resources, so the face model is the whole download.
+        update.fraction = share;
+        update.text = share < 0 ? QObject::tr("Downloading the face model…")
+                                : QObject::tr("Downloading the face model… %1%").arg(qRound(share * 100));
     } else {
         return update;
     }

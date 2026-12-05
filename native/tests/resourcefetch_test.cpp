@@ -34,6 +34,9 @@ int main()
     check(near(u.fraction, 0.85), "and takes a little");
     u = readResourceLine("progress face-model 10 20");
     check(near(u.fraction, 0.925) && u.text.startsWith("Downloading the face model"), "the face model is last");
+    u = readResourceLine("progress face-model-only 10 20");
+    check(near(u.fraction, 0.5) && u.text.startsWith("Downloading the face model"),
+          "with the program's own resources, the face model is the whole job");
     u = readResourceLine("error Could not find the installer. Try again later.");
     check(u.kind == ResourceUpdate::Error && u.text == "Could not find the installer. Try again later.", "errors are shown as given");
     u = readResourceLine("done\r");

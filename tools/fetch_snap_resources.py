@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""Fetch the files Lenses need, on a computer without Snap Camera.
+"""Fetch the face model, and Snap's resource folder where the program has none.
 
-SnapKam's Lens engine reads Snap's own resource folder, CoreResources.bundle
-(the engine's shader library and face models), which SnapKam may not ship.
-This finds the original Snap Camera 1.21.0 installer in a public archive (the
-Internet Archive, and any mirror listed in tools/snap-sources.txt), checks
-that it is that exact file (the MD5 setup.sh also checks), takes
-CoreResources.bundle out of it with innoextract and deletes the rest. It also
-fetches dlib's 68-point face model, which is not shipped either (its training
-data's licence excludes commercial use), and checks its published checksums.
+The installed SnapKam carries its own resource folder, so on a computer
+without Snap Camera nothing of Snap's is needed. The dlib 68-point face model
+is not shipped (its training data's licence excludes commercial use); this
+fetches it and checks its published checksums. Where the program has no own
+resources, this also finds the original Snap Camera 1.21.0 installer in a
+public archive (the Internet Archive, and any mirror listed in
+tools/snap-sources.txt), checks that it is that exact file (the MD5 setup.sh
+also checks), takes CoreResources.bundle out of it with innoextract and
+deletes the rest.
 
-    python3 tools/fetch_snap_resources.py --runtime DIR [--innoextract PATH]
+    python3 tools/fetch_snap_resources.py --runtime DIR [--no-snap-bundle] [--innoextract PATH]
 
 Everything lands under DIR (app/CoreResources.bundle, face-deps/), and parts
 already there are kept. A failure leaves nothing half-written. The app reads
 the output, one line per event:
 
-    progress <installer|extract|face-model> <done> <total>
+    progress <installer|extract|face-model|face-model-only> <done> <total>
     error <text>
     done
 """
@@ -244,6 +245,8 @@ def _progress(step):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--runtime', required=True, help='Where SnapKam keeps its files')
+    parser.add_argument('--no-snap-bundle', action='store_true',
+                        help='fetch only the face model: the program has its own resources')
     parser.add_argument('--innoextract', default=shutil.which('innoextract') or 'innoextract')
     parser.add_argument('--innoextract-python', help=argparse.SUPPRESS)  # tests: run a Python stand-in
     parser.add_argument('--sources', default=str(SOURCES), help='Mirror URLs of the installer, one a line')
@@ -255,7 +258,7 @@ def main(argv=None):
     runtime = Path(args.runtime)
     innoextract = ([args.innoextract_python] if args.innoextract_python else []) + [args.innoextract]
     try:
-        if not has_core_resources(runtime):
+        if not args.no_snap_bundle and not has_core_resources(runtime):
             candidates = find_installer_candidates(args.search_url, args.metadata_url, args.download_url, args.sources)
             if not candidates:
                 raise FetchError('Could not find the Snap Camera 1.21.0 installer in the public archive. Try again later.')
@@ -273,7 +276,8 @@ def main(argv=None):
             extract_core_resources(installer, runtime, innoextract)
             print('progress extract 1 1', flush=True)
         if not (runtime / 'face-deps' / FACE_MODEL_NAME).is_file():
-            fetch_face_model(args.dlib_url, runtime, report=_progress('face-model'))
+            step = 'face-model-only' if args.no_snap_bundle else 'face-model'
+            fetch_face_model(args.dlib_url, runtime, report=_progress(step))
     except FetchError as error:
         print('error ' + ' '.join(str(error).split()), flush=True)
         return 1
