@@ -94,6 +94,8 @@ ApplicationWindow {
     readonly property bool discovering: tab === "discover"
     property bool discoverStarted: false
     property var previewLens: null
+    // What the Discover test hooks asked for once the results are in.
+    property string pendingDiscoverAction: discoverAction
     readonly property bool atHome: tab === "home" && !searching
     readonly property bool atEffects: tab === "effects" && !searching
     onTabChanged: if (tab === "discover" && !discoverStarted) {
@@ -1818,17 +1820,19 @@ ApplicationWindow {
                 }
                 RowLayout {
                     spacing: 8
-                    Button {
+                    Chip {
                         text: qsTr("Import")
-                        highlighted: true
+                        selected: true
+                        implicitHeight: 34
                         enabled: !backend.importing && lensPreview.lens !== null
                         onClicked: {
                             backend.importJakuLens(lensPreview.lens)
                             lensPreview.close()
                         }
                     }
-                    Button {
+                    Chip {
                         text: qsTr("Close")
+                        implicitHeight: 34
                         onClicked: lensPreview.close()
                     }
                 }
@@ -1913,6 +1917,22 @@ ApplicationWindow {
         target: backend
         function onLensesChanged() { if (window.picks.length === 0) window.shuffle() }
     }
+    Connections {
+        target: backend.discover
+        function onResultsChanged() {
+            if (window.pendingDiscoverAction.length === 0 || backend.discover.results.length === 0)
+                return
+            const lens = backend.discover.results[0]
+            const action = window.pendingDiscoverAction
+            window.pendingDiscoverAction = ""
+            if (action === "preview") {
+                window.previewLens = lens
+                lensPreview.open()
+            } else if (action === "import") {
+                backend.importJakuLens(lens)
+            }
+        }
+    }
     Component.onCompleted: {
         backend.attach(preview.videoSink)
         window.sourceIndex = !startWithPattern && backend.sources.length > 1 ? 1 : 0
@@ -1923,6 +1943,11 @@ ApplicationWindow {
             window.tab = startTab
         else if (backend.lenses.length === 0)
             window.tab = "discover"
+        if (discoverQuery !== "") {
+            window.tab = "discover"
+            search.text = discoverQuery
+            backend.discover.search(discoverQuery)
+        }
         if (window.tab === "discover" && !window.discoverStarted) {
             window.discoverStarted = true
             backend.discover.loadCategories()

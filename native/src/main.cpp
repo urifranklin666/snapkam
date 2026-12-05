@@ -1769,6 +1769,10 @@ int main(int argc, char **argv)
     engine.rootContext()->setContextProperty("startWithPattern", parser.isSet("test-pattern") || parser.isSet("still"));
     // For pictures of the interface: SNAPCAM_START_TAB=effects (or favorites, all) opens that page.
     engine.rootContext()->setContextProperty("startTab", qEnvironmentVariable("SNAPCAM_START_TAB"));
+    // The Discover page's test hooks: a search to make on opening, and what to do
+    // with its first result ("preview" or "import"), for checking it unattended.
+    engine.rootContext()->setContextProperty("discoverQuery", qEnvironmentVariable("SNAPCAM_DISCOVER_QUERY"));
+    engine.rootContext()->setContextProperty("discoverAction", qEnvironmentVariable("SNAPCAM_DISCOVER_ACTION"));
     if (parser.isSet("still"))
         controller.still = QImage(parser.value("still"));
     engine.load(QUrl("qrc:/Main.qml"));
