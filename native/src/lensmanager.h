@@ -59,6 +59,11 @@ CatalogImport importFileIntoLensCatalog(const QString &path, const QDir &library
 // name, creator and deeplink, and the package comes from the archive's unlock
 // endpoint.
 CatalogImport importJakuIntoLensCatalog(const QJsonObject &listing, const QDir &library);
+// Takes a Lens out of the library: its catalog entry, unlock record, archive,
+// preview picture and kinds. Only a bare archive name under the library's
+// assets/ is deleted. False with `error` set when the catalog cannot be read,
+// is busy, or has no such Lens.
+bool removeFromLensCatalog(const QString &id, const QDir &library, QString &error);
 // Works out an imported Lens's kinds and draws its preview picture, with the project's
 // tools (tools/lens_tags.py, tools/lens_thumbnails.py), so the browser can show and sort
 // it. Waits for them (some seconds). Returns false when the tools are not there or fail;

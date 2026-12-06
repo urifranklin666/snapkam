@@ -94,6 +94,7 @@ ApplicationWindow {
     readonly property bool discovering: tab === "discover"
     property bool discoverStarted: false
     property var previewLens: null
+    property var removingLens: null
     // What the Discover test hooks asked for once the results are in.
     property string pendingDiscoverAction: discoverAction
     readonly property bool atHome: tab === "home" && !searching
@@ -288,6 +289,26 @@ ApplicationWindow {
                 HoverHandler { id: partHover }
                 ToolTip.visible: partHover.hovered
                 ToolTip.text: qsTr("The engine cannot draw every part of this Lens yet.")
+            }
+            Rectangle {
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.margins: 6
+                visible: hover.hovered || cell.current
+                width: 26
+                height: 26
+                radius: 13
+                color: removeHover.hovered ? "#f0101114" : "#a6101114"
+                Label {
+                    anchors.centerIn: parent
+                    text: "✕"
+                    font.pixelSize: 13
+                    color: "white"
+                }
+                HoverHandler { id: removeHover }
+                TapHandler { onTapped: { window.removingLens = cell.lens; removeLensDialog.open() } }
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Remove from the library")
             }
             Rectangle {
                 anchors.right: parent.right
@@ -1840,6 +1861,41 @@ ApplicationWindow {
         }
     }
 
+    Dialog {
+        id: removeLensDialog
+        anchors.centerIn: parent
+        title: qsTr("Remove Lens")
+        modal: true
+        standardButtons: Dialog.NoButton
+        property var lens: window.removingLens
+        ColumnLayout {
+            spacing: 10
+            Label {
+                width: 360
+                wrapMode: Text.Wrap
+                text: qsTr("Remove “%1” from your library? Its archive and picture are deleted. You can find it again in Discover.").arg(removeLensDialog.lens ? removeLensDialog.lens.name : "")
+            }
+            RowLayout {
+                spacing: 8
+                Chip {
+                    text: qsTr("Remove")
+                    selected: true
+                    implicitHeight: 34
+                    onClicked: {
+                        if (removeLensDialog.lens)
+                            backend.removeLens(removeLensDialog.lens.id)
+                        removeLensDialog.close()
+                    }
+                }
+                Chip {
+                    text: qsTr("Cancel")
+                    implicitHeight: 34
+                    onClicked: removeLensDialog.close()
+                }
+            }
+        }
+    }
+
     FileDialog {
         id: lensDialog
         objectName: "lensDialog"
@@ -1915,7 +1971,11 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+B"; onActivated: window.browserShown = !window.browserShown }
     Connections {
         target: backend
-        function onLensesChanged() { if (window.picks.length === 0) window.shuffle() }
+        function onLensesChanged() {
+            if (window.picks.length === 0) window.shuffle()
+            if (backend.lenses.length === 0 && window.tab !== "discover" && startTab === "")
+                window.tab = "discover"
+        }
     }
     Connections {
         target: backend.discover

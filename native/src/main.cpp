@@ -513,6 +513,36 @@ public:
         // The catalog list itself stays as it is, so that the browser keeps its place.
         emit marksChanged();
     }
+    // Takes a Lens out of the library, and off the picture when it is the one on.
+    Q_INVOKABLE bool removeLens(const QString &id)
+    {
+        if (importPending)
+            return false;
+        QString path;
+        for (const QVariant &entry : std::as_const(catalog))
+            if (entry.toMap().value("id").toString() == id)
+                path = entry.toMap().value("path").toString();
+        QString error;
+        if (!removeFromLensCatalog(id, QDir(Paths::userRuntime() + "/ravenous-catalog"), error)) {
+            importStatus = error;
+            emit importChanged();
+            return false;
+        }
+        if (!path.isEmpty() && QDir::cleanPath(path) == QDir::cleanPath(activePath))
+            clearLens();
+        QStringList favorites = settings.value("favorites").toStringList();
+        if (favorites.removeOne(id))
+            settings.setValue("favorites", favorites);
+        QStringList recent = settings.value("recent").toStringList();
+        if (recent.removeOne(id))
+            settings.setValue("recent", recent);
+        readCatalog();
+        emit marksChanged();
+        importStatus = tr("Removed the Lens from the library.");
+        emit importChanged();
+        return true;
+    }
+
     QStringList favoriteIds() const { return settings.value("favorites").toStringList(); }
     QStringList recentIds() const { return settings.value("recent").toStringList(); }
     QString lensCreator() const

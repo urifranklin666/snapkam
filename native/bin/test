@@ -45,6 +45,9 @@ native_dir=$(cd "$(dirname "$0")/.." && pwd)
     "$moc" src/lensdiscover.h -o build/moc_lensdiscover.cpp
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lensdiscover_test.cpp src/lensdiscover.cpp build/moc_lensdiscover.cpp \
         $(pkg-config --cflags --libs Qt6Core Qt6Network) -o build/lensdiscover-test
+    "$moc" src/lensmanager.h -o build/moc_lensmanager.cpp
+    c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lenscatalog_test.cpp src/lensmanager.cpp src/lenslink.cpp src/platformpaths.cpp build/moc_lensmanager.cpp \
+        $(pkg-config --cflags --libs Qt6Core Qt6Network Qt6Concurrent) -o build/lenscatalog-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/clientlandmarks_test.cpp \
         $(pkg-config --cflags --libs Qt6Gui) -pthread -o build/clientlandmarks-test
     c++ -std=c++17 -fPIC -Wall -Wextra -Isrc tests/lensmesh_test.cpp src/lensmesh.cpp src/scenerecords.cpp \
@@ -110,6 +113,7 @@ if [[ -f "$candide" ]]; then "$native_dir/build/candide-test" "$candide"; else "
 "$native_dir/build/ownfacefit-test"
 "$native_dir/build/ownmeshv3-test"
 "$native_dir/build/lensdiscover-test"
+"$native_dir/build/lenscatalog-test"
 "$native_dir/build/clientlandmarks-test"
 bundle="$native_dir/../Snap Camera/CoreResources.bundle"
 if [[ -f "$bundle/TrackingData/Mesh_V3/FaceMeshModel.bin" ]]; then "$native_dir/build/facemeshfit-test" "$bundle"; else "$native_dir/build/facemeshfit-test"; fi

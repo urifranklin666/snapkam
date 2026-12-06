@@ -36,7 +36,7 @@ SnapKam runs on Linux and on Windows. Both are the same app: the Lens engine, th
 - **Linux:** x86-64 with a graphics card that does OpenGL ES 3, plus `v4l2loopback` and FFmpeg for the virtual camera.
 - **Windows:** Windows 10 (version 1809 or later) or Windows 11, on a 64-bit PC. The installer brings everything else.
 - A camera.
-- **Lenses are not included.** Wear one you already have, import a Lens package, or open the **Discover** page: it searches the community archive (Jaku's) for a Lens, shows a preview and imports it. Discover sends your search words to that archive, and does nothing until you open the page. SnapKam draws with its own resources; the only first-run download is the dlib face model, which cannot be shipped. The built-in effects work straight away.
+- **Lenses are not included.** Wear one you already have, import a Lens package, or open the **Discover** page: it searches the community archive (Jaku's) for a Lens, shows a preview and imports it. The **✕** on a Lens (shown on hover, and on the one you are wearing) removes it from your library. Discover sends your search words to that archive, and does nothing until you open the page. SnapKam draws with its own resources; the only first-run download is the dlib face model, which cannot be shipped. The built-in effects work straight away.
 
 ## Install
 

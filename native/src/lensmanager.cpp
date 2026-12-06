@@ -4,9 +4,11 @@
 
 #include <QCryptographicHash>
 #include <QFile>
+#include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QLockFile>
 #include <QProcess>
 #include <QSaveFile>
@@ -114,6 +116,69 @@ CatalogImport importJakuIntoLensCatalog(const QJsonObject &listing, const QDir &
     if (archive.isEmpty())
         return {false, error};
     return storeInLensCatalog(archive, name, entry, unlock, library);
+}
+
+bool removeFromLensCatalog(const QString &id, const QDir &library, QString &error)
+{
+    if (id.isEmpty() || id.contains('/')) {
+        error = QObject::tr("That is not a Lens id.");
+        return false;
+    }
+    QLockFile lock(library.filePath("catalog.lock"));
+    if (!lock.tryLock(2000)) {
+        error = QObject::tr("The Lens catalog is busy.");
+        return false;
+    }
+    bool valid;
+    auto catalog = readCatalog(library, valid);
+    if (!valid) {
+        error = QObject::tr("The existing Lens catalog could not be read.");
+        return false;
+    }
+    auto entries = catalog.value("lenses").toArray();
+    auto unlocks = catalog.value("unlocks").toObject();
+    qsizetype index = 0;
+    while (index < entries.size() && entries.at(index).toObject().value("unlockable_id").toVariant().toString() != id)
+        ++index;
+    if (index == entries.size()) {
+        error = QObject::tr("That Lens is not in the library.");
+        return false;
+    }
+    const QString asset = unlocks.value(id).toObject().value("asset").toString();
+    entries.removeAt(index);
+    unlocks.remove(id);
+    catalog.insert("lenses", entries);
+    catalog.insert("unlocks", unlocks);
+    if (!save(library.filePath("catalog.json"), QJsonDocument(catalog).toJson())) {
+        error = QObject::tr("Could not save the Lens catalog.");
+        return false;
+    }
+    // The archive, only when the catalog names a plain file of this Lens inside
+    // the library: a catalog is data, and must not be able to delete elsewhere.
+    if (!asset.isEmpty() && !asset.contains('/') && asset.startsWith(id + '-'))
+        QFile::remove(library.filePath("assets/" + asset));
+    // The preview picture and the kinds are beside the catalog folder.
+    const QDir runtime = QFileInfo(library.absolutePath()).dir();
+    QFile::remove(runtime.filePath("lens-thumbnails/" + id + ".jpg"));
+    const QString tagsPath = runtime.filePath("lens-tags.json");
+    QByteArray tagsData;
+    {
+        QFile tags(tagsPath);
+        if (tags.open(QIODevice::ReadOnly) && tags.size() < 16 * 1024 * 1024)
+            tagsData = tags.readAll();
+    }
+    if (!tagsData.isEmpty()) {
+        auto known = QJsonDocument::fromJson(tagsData).object();
+        if (known.contains(id)) {
+            known.remove(id);
+            QSaveFile tags(tagsPath);
+            if (tags.open(QIODevice::WriteOnly)) {
+                tags.write(QJsonDocument(known).toJson());
+                tags.commit();
+            }
+        }
+    }
+    return true;
 }
 
 CatalogImport importFileIntoLensCatalog(const QString &path, const QDir &library)
