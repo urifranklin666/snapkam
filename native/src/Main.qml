@@ -684,6 +684,11 @@ ApplicationWindow {
                         y: parent.height + 6
                         MenuItem { text: qsTr("Import Lens file…"); enabled: !backend.importing; onTriggered: lensDialog.open() }
                         MenuItem { text: qsTr("Import from Snapchat link…"); enabled: !backend.importing; onTriggered: linkDialog.open() }
+                        MenuItem {
+                            text: qsTr("Remove Lens…")
+                            enabled: window.currentLens !== undefined && !backend.importing
+                            onTriggered: { window.removingLens = window.currentLens; removeLensDialog.open() }
+                        }
                         MenuSeparator {}
                         MenuItem {
                             text: qsTr("Hide Lenses that draw only partly")
