@@ -69,7 +69,7 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
         scriptAsset("s:old", "Files/old.js"), scriptAsset("s:oldmixer", "Files/oldmixer.js"),
         scriptAsset("s:older", "Files/older.js"), scriptAsset("s:prefab", "Files/prefab.js"),
         scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"), scriptAsset("s:child", "Files/childscript.js"), scriptAsset("s:textfill", "Files/textfill.js"), scriptAsset("s:filepick", "Files/filepick.js"), scriptAsset("s:expr", "Files/expr.js"), scriptAsset("s:copy", "Files/copydriver.js"),
-        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:tween", "Tween/Fake"),
+        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:inset", "Files/inset.js"), scriptAsset("s:tween", "Tween/Fake"),
         scriptAsset("s:usetween", "Files/usesTween.js"),
     };
     QJsonArray objects{object("o:cam", "Camera",
@@ -286,6 +286,8 @@ static QByteArray sources(const QString &path)
                "st.anchors.setCenter(new vec2(0.5, 0.25));\n";
     if (path == "Files/bad.js")
         return "print('before');\nscript.picture.getTransform().getWorldInverse();\nprint('after');\n";
+    if (path == "Files/inset.js")
+        return "script.picture.faceRegionIndices = [58, 25, 26, 111, 6, 112, 59];\n";
     if (path == "Files/handled.js")
         return "script.createEvent('TapEvent').bind(function () { script.picture.mainPass.scriptTap = true; });\n"
                "script.button.onTouchStart.add(function (e) { script.picture.mainPass.handlerStart = e.getTypeName(); });\n"
@@ -586,6 +588,26 @@ static void handledEvents()
     const auto *handlerMoved = find(host.result(), "handlerMoved");
     check(handlerMoved && std::abs(handlerMoved->value.toDouble() - 0.4) < 1e-9,
           "an interaction component's onTouchMove gets the position");
+}
+
+// A plain array a script writes (a FaceInset's region) reaches the write list as a list.
+static void arrayWrites()
+{
+    const QJsonArray inputs{input("picture", "Component.Image", "c:image")};
+    const auto records = scene({object("o:i", "Inset", {}, {object("o:is", "Script", {scriptComponent("c:inset", "s:inset", {}, inputs)})})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(records, sources, 0, error), "a script writing an array starts");
+    bool found = false;
+    for (const auto &write : host.result().writes) {
+        if (write.name != "faceRegionIndices")
+            continue;
+        found = true;
+        const auto values = write.value.toArray();
+        check(values.size() == 7 && values.at(0).toInt() == 58 && values.at(6).toInt() == 59,
+              "the region's indices are written as a list");
+    }
+    check(found, "the array write is recorded as a list");
 }
 
 // Frames: update events, a delayed callback, and a script that fails part way.
@@ -1448,6 +1470,7 @@ int main()
     failuresAndEvents();
     prefixedEvents();
     handledEvents();
+    arrayWrites();
     frames();
     sceneWrites();
     transformWrites();

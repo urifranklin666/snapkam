@@ -191,6 +191,9 @@ struct LensInsetEffect {
     int renderOrder = 0;
     int faceIndex = 0;
     int region = 0; // as faceInsetOutline
+    // A region a script defines: the face model (Candide) vertices around it, in
+    // the picture. Empty for the stored regions; region 4 has no outline of its own.
+    QList<int> outline;
     int subdivided = 64;
     float contraction = 0, expansion = 0, scaleFactor = 13;
     bool flipX = false, flipY = false;

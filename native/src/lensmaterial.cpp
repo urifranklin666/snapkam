@@ -1520,6 +1520,8 @@ void collectInsets(const QJsonArray &objects, QHash<QString, LensInsetEffect> &e
             effect.renderOrder = field(component, "renderorder").value("value").toInt(0);
             effect.faceIndex = field(component, "faceIndex").value("value").toInt(0);
             effect.region = field(component, "faceRegion").value("value").toInt(0);
+            for (const auto &value : field(component, "faceRegionIndices").value("value").toArray())
+                effect.outline.append(value.toInt());
             effect.subdivided = field(inset, "numSubdivided").value("value").toInt(64);
             effect.contraction = float(field(inset, "contraction").value("value").toDouble(0));
             effect.expansion = float(field(inset, "expansion").value("value").toDouble(0));

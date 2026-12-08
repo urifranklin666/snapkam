@@ -339,6 +339,8 @@ const char prelude[] = R"JS(
     var D, writes, proxies, passes, state, apis;
 
     function toPlain(value) {
+        // A plain array (a region's point indices, a list of layers) travels as a list.
+        if (Array.isArray(value)) return value.map(toPlain);
         // matrices go to a material as their flat column-major numbers
         if (value instanceof mat4 || value instanceof mat3) return value.m;
         if (value && value.__keys) return value.__keys.map(function (k) { return value[k]; });

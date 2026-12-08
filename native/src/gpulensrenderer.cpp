@@ -2167,8 +2167,15 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                         effect.faceIndex = write.value.toInt();
                         write.applied = true;
                     }
+                    if (write.kind == "property" && write.name == "faceRegionIndices" && write.target == effect.component &&
+                        write.value.isArray()) {
+                        effect.outline.clear();
+                        for (const auto &index : write.value.toArray())
+                            effect.outline.append(index.toInt());
+                        write.applied = true;
+                    }
                 }
-                const QList<int> outline = faceInsetOutline(effect.region);
+                const QList<int> outline = effect.outline.isEmpty() ? faceInsetOutline(effect.region) : effect.outline;
                 const int node = draws.rig.byUid.value(effect.objectUid, -1);
                 if (outline.isEmpty()) {
                     reason = QStringLiteral("Face region %1 is not supported.").arg(effect.region);
