@@ -95,6 +95,9 @@ ApplicationWindow {
     property bool discoverStarted: false
     property var previewLens: null
     property var removingLens: null
+    // True from the moment a drag begins until the next press, so a drag does not
+    // also count as a tap.
+    property bool touchMoved: false
     // What the Discover test hooks asked for once the results are in.
     property string pendingDiscoverAction: discoverAction
     readonly property bool atHome: tab === "home" && !searching
@@ -123,6 +126,14 @@ ApplicationWindow {
             known[lens.id] = lens
         return ids.map(id => known[id]).filter(lens => lens !== undefined)
     }
+    // A position in the picture, in the coordinates a Lens's touch events take.
+    function sendTouch(point, phase) {
+        const shown = preview.contentRect
+        if (shown.width <= 0 || shown.height <= 0)
+            return
+        backend.touchLens((point.x - shown.x) / shown.width, (point.y - shown.y) / shown.height, phase)
+    }
+
     function wear(lens) {
         if (lens.path === backend.lensPath)
             backend.clearLens()
@@ -527,9 +538,25 @@ ApplicationWindow {
                 anchors.fill: parent
                 fillMode: VideoOutput.PreserveAspectFit
             }
-            // A click on the picture is a tap for the Lens: many switch modes on it.
+            // A drag is a raw touch (TouchStart, TouchMove, TouchEnd); a click
+            // without a drag stays a tap, with the script's TapEvent.
+            DragHandler {
+                id: lensTouch
+                onActiveChanged: {
+                    if (active) {
+                        window.touchMoved = true
+                        sendTouch(centroid.pressPosition, 0)
+                    } else {
+                        sendTouch(centroid.position, 2)
+                    }
+                }
+                onCentroidChanged: if (active) sendTouch(centroid.position, 1)
+            }
             TapHandler {
+                onPressedChanged: if (pressed) window.touchMoved = false
                 onTapped: eventPoint => {
+                    if (window.touchMoved)
+                        return
                     const shown = preview.contentRect
                     if (shown.width > 0 && shown.height > 0)
                         backend.tapLens((eventPoint.position.x - shown.x) / shown.width,

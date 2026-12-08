@@ -1343,17 +1343,11 @@ const char prelude[] = R"JS(
                 m.isSelected = function () { return false; };
                 m.isHovered = function () { return false; };
                 m.isFocused = function () { return false; };
-                // A handler is an event a script adds to (`.onTap.add(fn)`); nothing is
-                // delivered through it here, so the list is accepted and stays empty.
-                var handler = function (name) {
-                    return state[uid + ':on:' + name] || (state[uid + ':on:' + name] = {
-                        enabled: true, add: function () {}, remove: function () {}, clear: function () {},
-                        trigger: function () {}, bind: function () {}, unbind: function () {}
-                    });
-                };
+                // A gesture reaches these handlers through the host's tap and touch calls;
+                // focus, hover and long press never happen here.
                 ['onTap', 'onTouchStart', 'onTouchEnd', 'onTouchMove', 'onFocusStart', 'onFocusEnd',
                  'onHoverStart', 'onHoverEnd', 'onLongPress'].forEach(function (name) {
-                    m[name] = function () { return handler(name); };
+                    m[name] = function () { return handlerFor(uid, name); };
                 });
             }
             if (info.type === 'Component.MLComponent') {
@@ -1702,6 +1696,52 @@ const char prelude[] = R"JS(
         return m;
     }
 
+    // An event handler a script adds to (`interaction.onTap.add(fn)`, `object.onDisabled.add(fn)`).
+    // The callback belongs to the script that added it, so its errors are reported against that script.
+    function handlerFor(uid, name) {
+        var key = uid + ':on:' + name;
+        if (state[key]) return state[key];
+        var callbacks = [], firing = false;
+        var handler = {
+            enabled: true,
+            add: function (callback) {
+                if (typeof callback === 'function') callbacks.push({ fn: callback, run: current });
+            },
+            remove: function (callback) {
+                for (var i = callbacks.length - 1; i >= 0; --i)
+                    if (callbacks[i].fn === callback) callbacks.splice(i, 1);
+            },
+            clear: function () { callbacks.length = 0; },
+            bind: function (callback) { handler.add(callback); },
+            unbind: function (callback) { handler.remove(callback); },
+            trigger: function (argument) {
+                if (!handler.enabled || firing) return;
+                firing = true;
+                callbacks.slice().forEach(function (item) {
+                    if (item.run && item.run.error) return;
+                    attempt(item.run || { error: '' }, function () { item.fn(argument); });
+                });
+                firing = false;
+            }
+        };
+        state[key] = handler;
+        return handler;
+    }
+
+    // Delivers a gesture to every touch or interaction component's handler of that name.
+    // The engine has no hit test against a Lens's meshes, so a gesture goes to all of them,
+    // as the original's event callbacks already do.
+    function triggerInteraction(name, argument) {
+        if (!D || !D.things) return;
+        Object.keys(D.things).forEach(function (uid) {
+            var info = D.things[uid];
+            if (info.kind !== 'component' || (info.type !== 'Component.TouchComponent' && info.type !== 'Component.InteractionComponent'))
+                return;
+            var handler = state[uid + ':on:' + name];
+            if (handler) handler.trigger(argument);
+        });
+    }
+
     function thing(uid) {
         if (uid === undefined || uid === null || uid === '-1:-1') return null;
         if (proxies[uid]) return proxies[uid];
@@ -1712,6 +1752,8 @@ const char prelude[] = R"JS(
                 if (name === '__uid') return uid;
                 if (typeof name !== 'string' || name === '__keys') return undefined;
                 if (name in values) return values[name];
+                if (info.kind === 'object' && (name === 'onEnabled' || name === 'onDisabled'))
+                    return handlerFor(uid, name);
                 if (known[name]) return known[name]();
                 // Anything else on a script component is what its script put on `script` (undefined when it put nothing).
                 if (info.type === 'Component.ScriptComponent' && scriptObjects[uid]) return scriptObjects[uid][name];
@@ -1760,6 +1802,16 @@ const char prelude[] = R"JS(
                     (name === 'layer' && info.kind === 'object')) {
                     info.layers = layerNumber(value);
                     record('property', uid, info.type, name, info.layers);
+                    return true;
+                }
+                if (name === 'enabled' && info.kind === 'object') {
+                    var was = values.enabled === undefined ? true : !!values.enabled;
+                    values.enabled = !!value;
+                    record('property', uid, info.type, name, values.enabled);
+                    if (was !== !!value) {
+                        var handler = state[uid + ':on:' + (value ? 'onEnabled' : 'onDisabled')];
+                        if (handler) handler.trigger({});
+                    }
                     return true;
                 }
                 if (name === 'renderLayer') value = layerNumber(value);
@@ -1812,6 +1864,10 @@ const char prelude[] = R"JS(
         return script;
     }
     function makeEvent(type, run) {
+        // Newer scripts name events with the enum's own value ("SceneEvent.UpdateEvent");
+        // the scene's bound events already arrive without the prefix.
+        type = String(type);
+        if (type.indexOf('SceneEvent.') === 0) type = type.slice(11);
         var event = {
             type: type, run: run, enabled: true, callback: null,
             bind: function (callback) { this.callback = callback; },
@@ -2237,13 +2293,23 @@ const char prelude[] = R"JS(
         });
     }
     var faceEvents = ['FaceFoundEvent', 'FaceLostEvent', 'MouthOpenedEvent', 'MouthClosedEvent', 'BlinkStartedEvent', 'BlinkFinishedEvent', 'BrowsRaisedEvent', 'BrowsLoweredEvent',
-                      'BrowsReturnedToNormalEvent', 'SmileStartedEvent', 'SmileFinishedEvent', 'KissStartedEvent', 'KissFinishedEvent'];
-    var hostFired = faceEvents.concat(['OnStartEvent', 'TurnOnEvent', 'UpdateEvent', 'LateUpdateEvent', 'DelayedCallbackEvent',
-                     'TapEvent', 'TouchStartEvent', 'TouchEndEvent']);
+                      'BrowsReturnedToNormalEvent', 'SmileStartedEvent', 'SmileFinishedEvent', 'KissStartedEvent', 'KissFinishedEvent',
+                      'MouthWasJustOpenedEvent', 'MouthWasJustClosedEvent', 'BrowsWereJustRaisedEvent', 'BrowsWereJustFrownedEvent',
+                      'BrowsWereJustReturnedToNormalEvent', 'SmileJustStartedEvent', 'SmileJustFinishedEvent', 'KissJustStartedEvent', 'KissJustFinishedEvent'];
+    // The "Just" form is the same edge as its plain form; scripts bind whichever the
+    // Lens Studio version they were written for gave them.
+    var justForm = {'MouthOpenedEvent': 'MouthWasJustOpenedEvent', 'MouthClosedEvent': 'MouthWasJustClosedEvent',
+                    'BrowsRaisedEvent': 'BrowsWereJustRaisedEvent', 'BrowsLoweredEvent': 'BrowsWereJustFrownedEvent',
+                    'BrowsReturnedToNormalEvent': 'BrowsWereJustReturnedToNormalEvent',
+                    'SmileStartedEvent': 'SmileJustStartedEvent', 'SmileFinishedEvent': 'SmileJustFinishedEvent',
+                    'KissStartedEvent': 'KissJustStartedEvent', 'KissFinishedEvent': 'KissJustFinishedEvent'};
+    var hostFired = faceEvents.concat(['OnStartEvent', 'OnEnableEvent', 'TurnOnEvent', 'UpdateEvent', 'LateUpdateEvent', 'DelayedCallbackEvent',
+                     'TapEvent', 'TouchStartEvent', 'TouchMoveEvent', 'TouchEndEvent']);
     function report() {
         runs.forEach(function (run) { run.waiting = []; });
+        var fired = hostFired.concat(D.cameraEvent ? [D.cameraEvent] : []);
         events.forEach(function (event) {
-            if (hostFired.indexOf(event.type) < 0 && event.callback && event.run.waiting.indexOf(event.type) < 0)
+            if (fired.indexOf(event.type) < 0 && event.callback && event.run.waiting.indexOf(event.type) < 0)
                 event.run.waiting.push(event.type);
         });
         var fresh = writes;
@@ -2280,6 +2346,7 @@ const char prelude[] = R"JS(
         startEntry = runEntry;
         D.scripts.forEach(function (entry) { if (isLibrary(entry)) runEntry(entry); });
         D.scripts.forEach(function (entry) { if (!isLibrary(entry)) runEntry(entry); });
+        fire(['OnEnableEvent']);
         fire(['OnStartEvent', 'TurnOnEvent']);
         // The original tells a Lens at start that the front camera is on. Lens 54202820875 hides its
         // world objects, a monochrome effect among them, on that event: 13.85 from the original
@@ -2331,20 +2398,43 @@ const char prelude[] = R"JS(
 
     // A face event for one face: callbacks say which face they mean with `faceIndex` (0 when unset).
     G.__lensFace = function (type, index) {
-        if (faceEvents.indexOf(type) >= 0)
-            fire([type], function (event) { return (event.faceIndex || 0) === index; });
+        if (faceEvents.indexOf(type) >= 0) {
+            var filter = function (event) { return (event.faceIndex || 0) === index; };
+            fire([type], filter);
+            if (justForm[type]) fire([justForm[type]], filter);
+        }
         settleMixers();
         return report();
     };
 
     // A tap on the picture at (x, y), each from 0 to 1 with y counted from the
     // top: a touch that starts and ends in place, then the tap itself.
+    // A raw touch: 0 starts, 1 moves, 2 ends.
+    G.__lensTouch = function (phase, x, y) {
+        var types = ['TouchStartEvent', 'TouchMoveEvent', 'TouchEndEvent'];
+        var handlers = ['onTouchStart', 'onTouchMove', 'onTouchEnd'];
+        if (phase >= 0 && phase < 3) {
+            var position = function () { return new vec2(x, y); };
+            var argument = { getTypeName: function () { return types[phase]; }, getDeltaTime: function () { return delta; },
+                             getTapPosition: position, getTouchPosition: position, getTouchId: function () { return 0; } };
+            fire([types[phase]], null, argument);
+            triggerInteraction(handlers[phase], argument);
+            settleMixers();
+        }
+        return report();
+    };
+
     G.__lensTap = function (x, y) {
         var position = function () { return new vec2(x, y); };
-        var extra = { getTapPosition: position, getTouchPosition: position, getTouchId: function () { return 0; } };
-        fire(['TouchStartEvent'], null, extra);
-        fire(['TouchEndEvent'], null, extra);
-        fire(['TapEvent'], null, extra);
+        var touch = function (type) {
+            var argument = { getTypeName: function () { return type; }, getDeltaTime: function () { return delta; },
+                             getTapPosition: position, getTouchPosition: position, getTouchId: function () { return 0; } };
+            fire([type], null, argument);
+            triggerInteraction({ 'TouchStartEvent': 'onTouchStart', 'TouchEndEvent': 'onTouchEnd', 'TapEvent': 'onTap' }[type], argument);
+        };
+        touch('TouchStartEvent');
+        touch('TouchEndEvent');
+        touch('TapEvent');
         settleMixers();
         return report();
     };
@@ -3039,6 +3129,17 @@ bool LensScriptHost::tap(double x, double y, QString &error)
     duk_push_number(heap->context, x);
     duk_push_number(heap->context, y);
     return collect(duk_pcall(heap->context, 2) == 0, error);
+}
+
+bool LensScriptHost::touch(int phase, double x, double y, QString &error)
+{
+    if (!heap->context)
+        return true;
+    duk_get_global_string(heap->context, "__lensTouch");
+    duk_push_int(heap->context, phase);
+    duk_push_number(heap->context, x);
+    duk_push_number(heap->context, y);
+    return collect(duk_pcall(heap->context, 3) == 0, error);
 }
 
 bool LensScriptHost::setTracked(const QHash<QString, std::pair<QVector3D, QQuaternion>> &places, QString &error,

@@ -113,6 +113,8 @@ public:
     // A tap on the picture at (x, y), each from 0 to 1, y from the top. May be
     // called from another thread than render(); the scripts get it with the next frame.
     void tap(QPointF position);
+    // A raw touch: phase 0 starts, 1 moves, 2 ends.
+    void touch(QPointF position, int phase);
     // Mask kinds the cameras of the last drawn frame asked for.
     QStringList maskKinds() const;
     QString rendererName() const { return runner.renderer(); }
@@ -225,6 +227,7 @@ private:
     QList<std::pair<QString, int>> faceEventQueue; // decided this frame, for the scripts at the next
     std::mutex tapMutex;
     QList<QPointF> taps; // waiting for the next frame
+    QList<std::pair<QPointF, int>> touches; // and raw touches, by phase
     GpuLensReport lastReport;
     double scriptMs = 0, resolveMs = 0;
     double lastScriptTime = -1;

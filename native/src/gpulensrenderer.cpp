@@ -464,9 +464,24 @@ bool GpuLensRenderer::prepare(double time, QString &error)
     QElapsedTimer clock;
     clock.start();
     QList<QPointF> waiting;
+    QList<std::pair<QPointF, int>> waitingTouches;
     {
         const std::lock_guard<std::mutex> lock(tapMutex);
         waiting.swap(taps);
+        waitingTouches.swap(touches);
+    }
+    for (const auto &[position, phase] : std::as_const(waitingTouches)) {
+        if (!host)
+            break;
+        const auto call = [scripts = host, position, phase](QString &problem) {
+            return scripts->touch(phase, position.x(), position.y(), problem);
+        };
+        if (guarded(call, error))
+            scriptState = host->result();
+        else if (host)
+            return false;
+        else
+            error.clear();
     }
     for (const QPointF &position : std::as_const(waiting)) {
         if (!host)
@@ -619,6 +634,12 @@ QStringList GpuLensRenderer::maskKinds() const
         if (!kinds.contains(kind))
             kinds.append(kind);
     return kinds;
+}
+
+void GpuLensRenderer::touch(QPointF position, int phase)
+{
+    const std::lock_guard<std::mutex> lock(tapMutex);
+    touches.append({position, phase});
 }
 
 void GpuLensRenderer::tap(QPointF position)

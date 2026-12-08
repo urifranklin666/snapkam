@@ -69,7 +69,7 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
         scriptAsset("s:old", "Files/old.js"), scriptAsset("s:oldmixer", "Files/oldmixer.js"),
         scriptAsset("s:older", "Files/older.js"), scriptAsset("s:prefab", "Files/prefab.js"),
         scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"), scriptAsset("s:child", "Files/childscript.js"), scriptAsset("s:textfill", "Files/textfill.js"), scriptAsset("s:filepick", "Files/filepick.js"), scriptAsset("s:expr", "Files/expr.js"), scriptAsset("s:copy", "Files/copydriver.js"),
-        scriptAsset("s:tween", "Tween/Fake"),
+        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:tween", "Tween/Fake"),
         scriptAsset("s:usetween", "Files/usesTween.js"),
     };
     QJsonArray objects{object("o:cam", "Camera",
@@ -286,6 +286,24 @@ static QByteArray sources(const QString &path)
                "st.anchors.setCenter(new vec2(0.5, 0.25));\n";
     if (path == "Files/bad.js")
         return "print('before');\nscript.picture.getTransform().getWorldInverse();\nprint('after');\n";
+    if (path == "Files/handled.js")
+        return "script.createEvent('TapEvent').bind(function () { script.picture.mainPass.scriptTap = true; });\n"
+               "script.button.onTouchStart.add(function (e) { script.picture.mainPass.handlerStart = e.getTypeName(); });\n"
+               "script.button.onTap.add(function (e) { script.picture.mainPass.handlerTap = e.getTouchPosition().x; });\n"
+               "script.createEvent('TouchMoveEvent').bind(function (e) { script.picture.mainPass.moved = e.getTouchPosition().y; });\n"
+               "script.button.onTouchMove.add(function (e) { script.picture.mainPass.handlerMoved = e.getTouchPosition().x; });\n"
+               "script.target.onDisabled.add(function () { script.picture.mainPass.disabled = true; });\n"
+               "script.target.onEnabled.add(function () { script.picture.mainPass.enabledAgain = true; });\n"
+               "script.target.enabled = false;\n"
+               "script.target.enabled = true;\n";
+    if (path == "Files/prefixed.js")
+        return "script.createEvent('SceneEvent.OnEnableEvent').bind(function () { script.picture.mainPass.enableRan = true; });\n"
+               "var frames = 0;\n"
+               "script.createEvent('SceneEvent.UpdateEvent').bind(function () { script.picture.mainPass.prefixedFrames = ++frames; });\n"
+               "script.createEvent('SceneEvent.MouthWasJustOpenedEvent').bind(function () { script.picture.mainPass.justOpened = true; });\n"
+               "script.createEvent('MouthOpenedEvent').bind(function () { script.picture.mainPass.opened = true; });\n"
+               "script.createEvent('CameraFrontEvent').bind(function () { script.picture.mainPass.frontRan = true; });\n"
+               "script.createEvent('SnapRecordStartEvent').bind(function () {});\n";
     if (path == "Files/events.js")
         return "script.createEvent('OnStartEvent').bind(function () { script.picture.enabled = false; });\n"
                "script.createEvent('UpdateEvent').bind(function () { script.picture.mainPass.baseColor = new vec4(0, 0, 0, getTime()); });\n"
@@ -508,6 +526,66 @@ static void failuresAndEvents()
     check(!missing.error.isEmpty(), "a script whose source is missing is reported");
     check(result.runs[5].error.contains("undefinedFunction"), "a script's own error is reported");
     check(!find(result, "baseColor", 1), "the UpdateEvent callback does not run at startup");
+}
+
+// Event names written the newer way ("SceneEvent.UpdateEvent"), the "Just" face
+// events, OnEnableEvent and the camera event: all of them name what the host fires.
+static void prefixedEvents()
+{
+    const QJsonArray picture{input("picture", "Component.Image", "c:image")};
+    const auto records = scene({object("o:p", "Prefixed", {}, {object("o:pp", "Prefix", {scriptComponent("c:prefixed", "s:prefixed", {}, picture)})})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(records, sources, 0, error), "a script with prefixed events starts");
+    if (host.result().runs.isEmpty())
+        return;
+    check(host.result().runs[0].waiting == QStringList{"SnapRecordStartEvent"}, "only the unsupported event is waiting");
+    const auto *enable = find(host.result(), "enableRan");
+    check(enable && enable->value.toBool(), "OnEnableEvent fires at start");
+    check(find(host.result(), "frontRan") != nullptr, "the camera event fires at start");
+    check(host.update(1.0 / 30, 1.0 / 30, error), "the prefixed script takes a frame");
+    const auto *frames = find(host.result(), "prefixedFrames");
+    check(frames && frames->value.toInt() == 1, "a SceneEvent.UpdateEvent callback runs each frame");
+    check(host.faceEvent("MouthOpenedEvent", 0, error), "a mouth event is delivered");
+    check(find(host.result(), "opened") && find(host.result(), "justOpened"),
+          "the Just form of a face event fires with the plain form");
+}
+
+// Interaction components' handlers (onTap, onTouchStart) and a scene object's
+// onEnabled/onDisabled get the same gestures the script's own events do.
+static void handledEvents()
+{
+    const QJsonArray picture{input("picture", "Component.Image", "c:image")};
+    const QJsonArray inputs{input("picture", "Component.Image", "c:image"),
+                            input("button", "Component.InteractionComponent", "c:interact"),
+                            input("target", "SceneObject", "o:target")};
+    const auto records = scene({
+        object("o:held", "Held", {}, {object("o:h", "Handled",
+            {scriptComponent("c:handled", "s:handled", {}, inputs)}),
+            object("o:button", "Button", {item({val("uid", "c:interact"), val("type", "Component.InteractionComponent"),
+                                                val("isenabled", true)})}),
+            object("o:target", "Target", {})})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(records, sources, 0, error), "a script with handlers starts");
+    if (host.result().runs.isEmpty())
+        return;
+    check(host.result().runs[0].error.isEmpty() && host.result().runs[0].waiting.isEmpty(), "no handler is an unsupported event");
+    check(find(host.result(), "disabled") && find(host.result(), "disabled")->value.toBool(), "onDisabled fires when the object is disabled");
+    check(find(host.result(), "enabledAgain") && find(host.result(), "enabledAgain")->value.toBool(), "onEnabled fires when it is enabled again");
+    check(host.tap(0.3, 0.7, error), "a tap is delivered");
+    const auto *handler = find(host.result(), "handlerTap");
+    check(handler && std::abs(handler->value.toDouble() - 0.3) < 1e-9, "an interaction component's onTap gets the position");
+    const auto *start = find(host.result(), "handlerStart");
+    check(start && start->value.toString() == "TouchStartEvent", "its onTouchStart gets the event type");
+    check(find(host.result(), "scriptTap") != nullptr, "the script's own TapEvent also fires");
+    check(host.touch(0, 0.1, 0.2, error) && host.touch(1, 0.4, 0.6, error) && host.touch(2, 0.4, 0.6, error),
+          "a drag is delivered as three touches");
+    const auto *moved = find(host.result(), "moved");
+    check(moved && std::abs(moved->value.toDouble() - 0.6) < 1e-9, "a TouchMoveEvent callback gets the position");
+    const auto *handlerMoved = find(host.result(), "handlerMoved");
+    check(handlerMoved && std::abs(handlerMoved->value.toDouble() - 0.4) < 1e-9,
+          "an interaction component's onTouchMove gets the position");
 }
 
 // Frames: update events, a delayed callback, and a script that fails part way.
@@ -1368,6 +1446,8 @@ int main()
     decoding();
     tracer();
     failuresAndEvents();
+    prefixedEvents();
+    handledEvents();
     frames();
     sceneWrites();
     transformWrites();

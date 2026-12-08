@@ -85,6 +85,9 @@ public:
     // A tap on the picture at (x, y), each from 0 to 1, y from the top: fires
     // TouchStartEvent, TouchEndEvent and TapEvent callbacks.
     bool tap(double x, double y, QString &error);
+    // A raw touch: phase 0 starts, 1 moves, 2 ends. Fires TouchStartEvent,
+    // TouchMoveEvent or TouchEndEvent and the touch components' matching handlers.
+    bool touch(int phase, double x, double y, QString &error);
     // A face event ("MouthOpenedEvent", "FaceFoundEvent" ...) for the face with this index:
     // fires the callbacks bound to it whose `faceIndex` (0 unless a script set it) is that face.
     bool faceEvent(const QString &type, int faceIndex, QString &error);

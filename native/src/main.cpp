@@ -478,6 +478,15 @@ public:
             renderer->tap(QPointF(x, y));
     }
 
+    // A drag on the picture: phase 0 starts, 1 moves, 2 ends. A Lens's scripts
+    // receive the touch events and the interaction components their handlers.
+    Q_INVOKABLE void touchLens(double x, double y, int phase)
+    {
+        effectStage->reseed();
+        if (x >= 0 && x <= 1 && y >= 0 && y <= 1 && phase >= 0 && phase <= 2)
+            renderer->touch(QPointF(x, y), phase);
+    }
+
     // Puts the Lens of the last session back on, when none was asked for.
     Q_INVOKABLE void restoreLastLens()
     {
@@ -1240,6 +1249,7 @@ public:
     }
     void resetTracking() override { lens.resetTracking(); }
     void tap(QPointF position) override { lens.tap(position); }
+    void touch(QPointF position, int phase) override { lens.touch(position, phase); }
     QString status() const override { return note; }
 
 private:
