@@ -148,7 +148,10 @@ QByteArray downloadPackage(QNetworkAccessManager &network, const QString &id, co
     }
     const auto data = get(network, QNetworkRequest(archive), 16 * 1024 * 1024);
     const bool zip = data.startsWith("PK\x03\x04");
-    const bool lzc = !checksum.isEmpty() && data.startsWith(QByteArrayView("LZC\0", 4));
+    // The archive serves ZIPs today, but the engine reads the older LZC packages too,
+    // so a signed URL that returns one is as usable as a ZIP (its checksum, when the
+    // fallback gave one, is still checked below).
+    const bool lzc = data.startsWith(QByteArrayView("LZC\0", 4));
     if ((!zip && !lzc) || (!checksum.isEmpty() &&
         QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex() != checksum)) {
         error = QCoreApplication::translate("LensLink", "Could not download a valid archive for %1.").arg(name);
