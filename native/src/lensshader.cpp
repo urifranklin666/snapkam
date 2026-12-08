@@ -1,6 +1,7 @@
 #include <algorithm>
 #include "lensshader.h"
 
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -17,6 +18,37 @@ int countWord(const std::string &text, const std::string &word) {
         if (left && right) ++count;
     }
     return count;
+}
+
+// A Lens may declare a uniform a header it includes already declares (the original's
+// compiler accepts the repeat; ANGLE refuses it). Keep the first declaration of each name.
+std::string dropDuplicateUniforms(const std::string &source) {
+    std::string out;
+    std::unordered_set<std::string> seen;
+    size_t a = 0;
+    while (a < source.size()) {
+        size_t b = source.find('\n', a);
+        if (b == std::string::npos) b = source.size();
+        const std::string line = source.substr(a, b - a);
+        a = b + 1;
+        size_t i = line.find_first_not_of(" \t");
+        if (i != std::string::npos && line.compare(i, 7, "uniform") == 0 &&
+            (line.size() <= i + 7 || !wordChar(line[i + 7]))) {
+            size_t semi = line.find(';');
+            if (semi != std::string::npos && line.find('[') == std::string::npos &&
+                line.find_first_not_of(" \t", semi + 1) == std::string::npos) {
+                size_t e = semi;
+                while (e > i && (line[e - 1] == ' ' || line[e - 1] == '\t')) --e;
+                size_t s = e;
+                while (s > i && wordChar(line[s - 1])) --s;
+                if (s < e && !seen.insert(line.substr(s, e - s)).second)
+                    continue;
+            }
+        }
+        out += line;
+        out += '\n';
+    }
+    return out;
 }
 
 // Drops "in <type> <name>;" declarations whose name appears nowhere else.
@@ -108,7 +140,7 @@ LensShaderStage buildLensShaderStage(const std::string &shader, bool vertex, Len
         stage.source += extension + "\n";
     }
     stage.source += "precision highp sampler2DArray;\nprecision highp sampler3D;\n";
-    stage.source += vertex ? pruneUnusedInputs(result.source) : result.source;
+    stage.source += dropDuplicateUniforms(vertex ? pruneUnusedInputs(result.source) : result.source);
     stage.ok = true;
     return stage;
 }

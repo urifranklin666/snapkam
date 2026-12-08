@@ -94,7 +94,8 @@ struct LensImageEffect {
     double rotation = 0;
     bool flipX = false, flipY = false;
     // How a sprite's texture sits in `rect` when their shapes differ: 2 stretches
-    // it, 1 covers the rectangle and overflows, 0 fits inside (0 is unverified).
+    // it, 1 covers the rectangle and overflows, 0 fits inside, 3 and 4 fit its
+    // height or width and let the other side overflow.
     int textureStretch = 2;
     QSize textureSize; // of the main texture; empty when it is frame-sized
     // Set when a RectangleSetter on the object lays it over a face's crop square

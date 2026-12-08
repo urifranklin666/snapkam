@@ -97,6 +97,24 @@ int main() {
         }
     }
     {
+        // A Lens may declare a uniform its header also declares; the compile keeps one.
+        const std::string shader = "#include <std.glsl>\nuniform mat3 sc_ScreenTextureTransform;\nvoid main(){}\n";
+        auto resolve = [](const std::string &n, std::string &t) {
+            if (n != "std.glsl") return false;
+            t = "uniform mat3 sc_ScreenTextureTransform;\n";
+            return true;
+        };
+        auto vs = buildLensShaderStage(shader, true, LensRenderingSpace::Screen, {}, resolve);
+        int count = 0;
+        for (size_t at = vs.source.find("uniform mat3 sc_ScreenTextureTransform"); at != std::string::npos;
+             at = vs.source.find("uniform mat3 sc_ScreenTextureTransform", at + 1))
+            ++count;
+        if (!vs.ok || count != 1) {
+            ++failures;
+            fprintf(stderr, "FAIL duplicate uniform: %d declarations, %s%s\n", count, vs.source.c_str(), vs.error.c_str());
+        }
+    }
+    {
         // The library's sampling functions lose `inout` on their coordinate; sc_TransformUV keeps it.
         const std::string library = "vec2 sc_TransformUV(inout vec2 uv,bool t)\n{ return uv; }\n"
                                     "vec4 sc_SampleTexture(sampler2D s,inout vec2 uv,bool t)\n{ sc_TransformUV(uv,t); return vec4(uv,0.0,1.0); }\n";

@@ -1839,12 +1839,13 @@ void collectImages(const QByteArray &zip, const Assets &assets, const QJsonArray
                         // and 720x1280 (Lens 62273670876, 1.6 levels from that band of the source).
                         effect.textureStretch = stretch;
                         effect.textureSize = pictureSize;
-                    } else if ((stretch == 0 || stretch == 1) && !pictureSize.isEmpty()) {
+                    } else if ((stretch == 0 || stretch == 1 || stretch == 3 || stretch == 4) && !pictureSize.isEmpty()) {
                         // Mode 0 ("Fit") keeps the picture inside the rectangle, 1 ("Fill") covers
-                        // it, as for sprites. Two captures: a hint picture stored with 0 sits
-                        // inside its rectangle (Lens 33283320876), and a background whose script
-                        // asks for Fill covers the screen (Lens 45383910885, 3.3 against the
-                        // original; 70.3 when fitted).
+                        // it, as for sprites; 3 ("FitHeight") and 4 ("FitWidth") size it by one
+                        // side and let the other overflow. Two captures: a hint picture stored
+                        // with 0 sits inside its rectangle (Lens 33283320876), and a background
+                        // whose script asks for Fill covers the screen (Lens 45383910885, 3.3
+                        // against the original; 70.3 when fitted).
                         effect.textureStretch = stretch;
                         effect.textureSize = pictureSize;
                     }
@@ -2771,9 +2772,20 @@ GpuMesh imageMesh(const LensImageEffect &effect, QSize frame)
         // reference has exercised it.
         const double width = r.width() * frame.width(), height = r.height() * frame.height();
         const double shape = double(effect.textureSize.width()) / effect.textureSize.height();
-        const bool widthLimits = (width / height < shape) == (effect.textureStretch == 0);
-        const double w = widthLimits ? r.width() : r.height() * frame.height() * shape / frame.width();
-        const double h = widthLimits ? r.width() * frame.width() / shape / frame.height() : r.height();
+        double w, h;
+        if (effect.textureStretch == 3) {
+            // FitHeight: the rectangle's height, the width from the picture's shape.
+            h = r.height();
+            w = h * frame.height() * shape / frame.width();
+        } else if (effect.textureStretch == 4) {
+            // FitWidth: the rectangle's width, the height from the picture's shape.
+            w = r.width();
+            h = w * frame.width() / shape / frame.height();
+        } else {
+            const bool widthLimits = (width / height < shape) == (effect.textureStretch == 0);
+            w = widthLimits ? r.width() : r.height() * frame.height() * shape / frame.width();
+            h = widthLimits ? r.width() * frame.width() / shape / frame.height() : r.height();
+        }
         r = QRectF(r.center().x() - w / 2, r.center().y() - h / 2, w, h);
     }
     const float u0 = float(effect.flipX ? 1 - cutU : cutU), u1 = 1 - u0, v0 = float(effect.flipY ? 1 - cutV : cutV), v1 = 1 - v0;
