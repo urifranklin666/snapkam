@@ -381,8 +381,14 @@ static QByteArray sources(const QString &path)
                "var mesh = b.getMesh();\n"
                "b.appendVerticesInterleaved([1, 1, 1, 1, 0]);\n"
                "b.appendIndices([1]);\n"
+               "b.appendVerticesInterleavedFromTypedArray(new Float32Array([2, 2, 2, 1, 1, 9, 9, 9, 9, 9]), 5);\n"
+               "b.appendIndicesFromTypedArray(new Uint16Array([2, 7]), 1);\n"
                "b.updateMesh();\n"
                "script.visual.mesh = b.getMesh();\n"
+               "var made = scene.createSceneObject('stroke').createComponent('Component.MeshVisual');\n"
+               "made.mesh = b.getMesh();\n"
+               "var turned = vec3.slerp(new vec3(2, 0, 0), new vec3(0, 4, 0), 0.5), same = vec3.slerp(vec3.up(), vec3.up(), 0.5);\n"
+               "script.picture.mainPass.turned = new vec4(turned.x, turned.y, turned.length, same.y);\n"
                "script.picture.mainPass.counts = new vec2(b.getMesh().getVerticesCount(), b.getMesh().getIndicesCount());\n";
     if (path == "Files/proctex.js")
         return "var p = ProceduralTextureProvider.create(4, 2, Colorspace.RGBA);\n"
@@ -1103,9 +1109,20 @@ static void scriptMeshes()
             mesh = &write;
     check(mesh && mesh->type == "Asset.RenderMesh", "the mesh is described as a mesh asset");
     const auto data = QJsonDocument::fromJson(mesh ? mesh->value.toString().toUtf8() : QByteArray()).object();
-    check(data.value("attributes").toArray().size() == 2 && data.value("vertices").toArray().size() == 10 &&
-              data.value("indices").toArray().size() == 2,
-          "its attributes, vertices and indices travel with it");
+    check(data.value("attributes").toArray().size() == 2 && data.value("vertices").toArray().size() == 15 &&
+              data.value("indices").toArray().size() == 3 && data.value("vertices").toArray().at(13).toDouble() == 1,
+          "its attributes, vertices and indices travel with it, those from typed arrays up to the count given");
+    bool madeVisual = false;
+    for (const auto &write : host.result().writes)
+        if (write.kind == "create" && write.type == "Component.MeshVisual")
+            madeVisual = true;
+    check(madeVisual, "a mesh visual a script makes is put in the scene");
+    const auto *turned = find(host.result(), "turned");
+    const auto turnedValues = turned ? turned->value.toArray() : QJsonArray();
+    check(turnedValues.size() == 4 && qAbs(turnedValues.at(0).toDouble() - 3 * std::sqrt(0.5)) < 1e-6 &&
+              qAbs(turnedValues.at(1).toDouble() - 3 * std::sqrt(0.5)) < 1e-6 && qAbs(turnedValues.at(2).toDouble() - 3) < 1e-6 &&
+              turnedValues.at(3).toDouble() == 1,
+          "vec3.slerp turns between two directions, and between equal ones stays put");
     bool referenced = false;
     for (const auto &write : host.result().writes)
         if (write.kind == "property" && write.target == "c:vis" && write.name == "mesh" && mesh &&
@@ -1113,7 +1130,7 @@ static void scriptMeshes()
             referenced = true;
     check(referenced, "the visual points at the mesh's uid");
     const auto *counts = find(host.result(), "counts");
-    check(counts && counts->value == QJsonArray{2, 2}, "the mesh counts its vertices and indices");
+    check(counts && counts->value == QJsonArray{3, 3}, "the mesh counts its vertices and indices");
 }
 
 // A texture a script creates and writes pixels into, given to a material pass.

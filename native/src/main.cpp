@@ -1615,6 +1615,7 @@ int main(int argc, char **argv)
     parser.addOption({"gpu-engine", "Draw Lenses with the GPU engine (the archive's own shaders and scripts). The "
                                     "default for the live app; give it to use the engine with --render-frame."});
     parser.addOption({"tap-frame", "With --gpu-post-effects and --frames, tap the middle of the picture before this frame.", "index"});
+    parser.addOption({"drag-frames", "With --gpu-post-effects and --frames, drag along a curved path on the face from this frame to that one.", "first,last"});
     parser.addOption({"picked-image", "With --gpu-post-effects, the picture a Lens's image picker gets.", "image"});
     parser.addOption({"cpu-engine", "Use the older CPU renderer in the live app instead of the GPU engine."});
     parser.addOption({"gpu-post-effects", "Experimental: with --render-frame, draw the archive's enabled post effects "
@@ -1806,9 +1807,31 @@ int main(int argc, char **argv)
         GpuLensReport report;
         // --tap-frame N taps the middle of the picture before frame N, as a click on the preview would.
         const int tapFrame = parser.isSet("tap-frame") ? parser.value("tap-frame").toInt() : -1;
+        // --drag-frames FIRST,LAST drags a curved path over the face between those frames,
+        // as a finger would: start, moves, end. A curved path, not a straight one: some
+        // Lenses' own maths (a slerp through the drag) divides by sin 0 on a straight line.
+        int dragFirst = -1, dragLast = -1;
+        if (parser.isSet("drag-frames")) {
+            const QStringList parts = parser.value("drag-frames").split(',');
+            bool firstOk = false, lastOk = false;
+            if (parts.size() == 2) {
+                dragFirst = parts[0].trimmed().toInt(&firstOk);
+                dragLast = parts[1].trimmed().toInt(&lastOk);
+            }
+            if (!firstOk || !lastOk || dragFirst < 0 || dragLast <= dragFirst || dragLast >= frameCount) {
+                fprintf(stderr, "--drag-frames takes FIRST,LAST inside --frames, with LAST after FIRST.\n");
+                return 2;
+            }
+        }
         for (int index = 0; index < frameCount; ++index) {
             if (index == tapFrame)
                 lens.tap(QPointF(0.5, 0.5));
+            if (dragFirst >= 0 && index >= dragFirst && index <= dragLast) {
+                const double t = double(index - dragFirst) / double(dragLast - dragFirst);
+                const double pi = 3.141592653589793;
+                const QPointF at(0.40 + 0.20 * t, 0.62 - 0.06 * std::sin(pi * t));
+                lens.touch(at, index == dragFirst ? 0 : index == dragLast ? 2 : 1);
+            }
             frame = lens.render(cameraFrame, time + index * frameStep, &report, error);
             if (frame.isNull()) {
                 fprintf(stderr, "%s\n", qPrintable(error));

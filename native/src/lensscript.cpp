@@ -81,6 +81,14 @@ const char prelude[] = R"JS(
         V.one = function () { return map(new V(), function () { return 1; }); };
         V.lerp = function (a, b, t) { return map(a, function (v, k) { return v + (b[k] - v) * t; }); };
         V.angleBetween = function (a, b) { return a.angleTo(b); };
+        // Turning from one direction to the other at an even rate; the length goes straight
+        // from one to the other. Directions too close to tell apart are mixed in a line.
+        V.slerp = function (a, b, t) {
+            var la = a.length, lb = b.length, angle = a.angleTo(b), s = Math.sin(angle);
+            if (!(la > 0) || !(lb > 0) || s < 1e-6) return V.lerp(a, b, t);
+            var wa = Math.sin((1 - t) * angle) / s / la, wb = Math.sin(t * angle) / s / lb, l = la + (lb - la) * t;
+            return map(a, function (v, k) { return (v * wa + b[k] * wb) * l; });
+        };
         V.prototype.__keys = keys;
         G[name] = V;
         return V;
@@ -1153,9 +1161,11 @@ const char prelude[] = R"JS(
                 };
                 m.worldSpaceToScreenSpace = m.project;
                 m.screenSpaceToWorldSpace = function () {
-                    return function (point) {
+                    // The depth is the second argument (a distance from the camera; 0 is the camera's own
+                    // place), or the point's z where a script passes a vec3 alone.
+                    return function (point, absoluteDepth) {
                         var at = worldOf(info.object, 'Camera.screenSpaceToWorldSpace');
-                        var aspect = 1280 / 720, depth = -(point.z || 100);
+                        var aspect = 1280 / 720, depth = -(typeof absoluteDepth === 'number' ? absoluteDepth : (point.z || 100));
                         var x, y;
                         if (info.cameraType === 1) {
                             var half = (info.size || 10) / 2;
@@ -1556,7 +1566,8 @@ const char prelude[] = R"JS(
                     if (type === 'Component.Head') D.things[made].faceIndex = 0;
                     info.components.push(made);
                     if (type === 'Component.Camera' || type === 'Component.PostEffectVisual' || type === 'Component.Head' ||
-                        type === 'Component.Image' || type === 'Component.MLComponent' || type === 'Component.RectangleSetter')
+                        type === 'Component.Image' || type === 'Component.MLComponent' || type === 'Component.RectangleSetter' ||
+                        type === 'Component.MeshVisual' || type === 'Component.RenderMeshVisual')
                         record('create', made, type, '', thing(uid));
                     return thing(made);
                 };
@@ -2238,6 +2249,15 @@ const char prelude[] = R"JS(
     };
     MeshBuilder.prototype.appendIndices = function (values) {
         for (var i = 0; i < values.length; ++i) this.indices.push(+values[i] || 0);
+    };
+    // The same from a typed array, of which only the first `count` values are taken.
+    MeshBuilder.prototype.appendVerticesInterleavedFromTypedArray = function (values, count) {
+        var n = count === undefined ? values.length : Math.min(+count || 0, values.length);
+        for (var i = 0; i < n; ++i) this.vertices.push(+values[i] || 0);
+    };
+    MeshBuilder.prototype.appendIndicesFromTypedArray = function (values, count) {
+        var n = count === undefined ? values.length : Math.min(+count || 0, values.length);
+        for (var i = 0; i < n; ++i) this.indices.push(+values[i] || 0);
     };
     MeshBuilder.prototype.eraseVertices = function (from, count) {
         var stride = this.stride() || 1;
