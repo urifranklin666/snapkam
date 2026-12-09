@@ -2,6 +2,7 @@
 
 #include "baldhead.h"
 #include "ownfacefit.h"
+#include "bodytracker.h"
 #include "headpose.h"
 #include "headregressor.h"
 #include "dnnmodel.h"
@@ -50,6 +51,11 @@ struct GpuLensOptions {
     // in place of the dlib detector.
     QString detectorProgram;
     QStringList detectorArguments;
+    // The body landmark helper (tools/pose_landmarks.py), started when the Lens has
+    // ObjectTracking3D; bodyWaitMs is how long the first frame waits for its model.
+    QString bodyProgram;
+    QStringList bodyArguments;
+    int bodyWaitMs = 0;
     bool runScripts = false;
     int scriptTimeoutMs = 10000;
     // What a script that does not return does. Duktape cannot be interrupted
@@ -125,6 +131,8 @@ public:
     QList<LensSound> takeSounds();
     // Whether the Lens's materials take a picture from the user (ImagePicker).
     bool needsPhoto() const { return imagePicker; }
+    // The person's pose this frame, when the Lens tracks a body.
+    const BodyPose &bodyPose() const { return body; }
     // The picture the user chose for a texture; an empty one clears it and the next frame re-resolves.
     void setPickedImage(const QString &texture, const QImage &image);
     // Hint captions the scripts asked for since the last call (see lenshint.h).
@@ -254,6 +262,9 @@ private:
     QList<QString> pickedPhotos; // textures whose picture the app chose, for the next prepare
     bool imagePicker = false;
     int resolvedPicked = -1;
+    bool bodyNeeded = false;
+    BodyTracker bodyTracker;
+    BodyPose body;
     QHash<QString, QByteArray> soundTracks;
     void drainAudio();
     GpuLensReport lastReport;

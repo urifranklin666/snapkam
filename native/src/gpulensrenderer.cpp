@@ -132,8 +132,12 @@ bool GpuLensRenderer::guarded(const std::function<bool(QString &)> &call, QStrin
 bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions &settings, double time, QString &error)
 {
     archive = archiveBytes;
-    // Materials that take the user's picture are named once in the scene.
-    imagePicker = archiveMember(archive, "scene.scn", 16 * 1024 * 1024).contains("ImagePickerTextureProvider");
+    // Materials that take the user's picture, and Lenses that track a body, are
+    // named once in the scene.
+    const QByteArray sceneForFeatures = archiveMember(archive, "scene.scn", 16 * 1024 * 1024);
+    imagePicker = sceneForFeatures.contains("ImagePickerTextureProvider");
+    bodyNeeded = sceneForFeatures.contains("Asset.BodyTrackingAsset") || sceneForFeatures.contains("Component.ObjectTracking3D") ||
+                 sceneForFeatures.contains("Asset.HandTrackingAsset");
     options = settings;
     resolved = false;
     resolveCache = {};
@@ -419,6 +423,12 @@ bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions 
             tracker.landmarkHelperReady(options.landmarkWaitMs);
         if (!options.landmarkProgram.isEmpty() && !options.detectorProgram.isEmpty())
             tracker.useFaceDetector(options.detectorProgram, options.detectorArguments);
+        if (bodyNeeded && !options.bodyProgram.isEmpty()) {
+            bodyTracker.start(options.bodyProgram, options.bodyArguments);
+            if (options.bodyWaitMs > 0)
+                bodyTracker.ready(options.bodyWaitMs);
+            fprintf(stderr, "body tracking: %s\n", bodyTracker.started() ? "helper started" : "helper not started");
+        }
     }
     if (options.runScripts) {
         QString sceneError;
@@ -1026,6 +1036,13 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
                 error.clear();
         }
         drainAudio();
+    }
+    if (bodyNeeded && bodyTracker.started())
+        bodyTracker.locate(frame, body);
+    if (qEnvironmentVariableIsSet("SNAPCAM_SHOW_BODY")) {
+        const BodyPose::Joint &hips = body.joints[23];
+        fprintf(stderr, "body pose: %s hips %.3f %.3f %.3f vis %.2f\n", body.valid ? "valid" : "none",
+                hips.x, hips.y, hips.z, hips.visibility);
     }
     if (!candide.isEmpty()) {
         QList<CandideFit> fits;

@@ -1361,6 +1361,13 @@ public:
         // The face mesh model follows turned heads; without its setup the dlib predictor is used.
         const QString landmarkPython = Paths::helperPython("face-landmarks");
         const QString landmarkTool = Paths::toolPath("face_landmarks.py");
+        const QString bodyPython = Paths::helperPython("pose-landmarks");
+        const QString bodyTool = Paths::toolPath("pose_landmarks.py");
+        if (QFile::exists(bodyPython) && QFile::exists(bodyTool)) {
+            options.bodyProgram = bodyPython;
+            options.bodyArguments = {bodyTool};
+            options.bodyWaitMs = 20000;
+        }
         if (!options.faceModel.isEmpty() && QFile::exists(landmarkPython) && QFile::exists(landmarkTool) &&
             !qEnvironmentVariableIsSet("SNAPCAM_NO_FACE_MESH")) {
             options.landmarkProgram = landmarkPython;
@@ -1739,6 +1746,15 @@ int main(int argc, char **argv)
             if (QFile::exists(landmarkPython) && QFile::exists(landmarkTool)) {
                 options.landmarkProgram = landmarkPython;
                 options.landmarkArguments = {landmarkTool, "--serve"};
+                {
+                    const QString bodyPython = Paths::helperPython("pose-landmarks");
+                    const QString bodyTool = Paths::toolPath("pose_landmarks.py");
+                    if (QFile::exists(bodyPython) && QFile::exists(bodyTool)) {
+                        options.bodyProgram = bodyPython;
+                        options.bodyArguments = {bodyTool};
+                        options.bodyWaitMs = 20000;
+                    }
+                }
                 options.landmarkWaitMs = 20000;
             }
         }
@@ -1928,6 +1944,15 @@ int main(int argc, char **argv)
             if (QFile::exists(landmarkPython) && QFile::exists(landmarkTool)) {
                 options.landmarkProgram = landmarkPython;
                 options.landmarkArguments = {landmarkTool, "--serve"};
+                {
+                    const QString bodyPython = Paths::helperPython("pose-landmarks");
+                    const QString bodyTool = Paths::toolPath("pose_landmarks.py");
+                    if (QFile::exists(bodyPython) && QFile::exists(bodyTool)) {
+                        options.bodyProgram = bodyPython;
+                        options.bodyArguments = {bodyTool};
+                        options.bodyWaitMs = 20000;
+                    }
+                }
                 options.landmarkWaitMs = 20000;
             }
         }
