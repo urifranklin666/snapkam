@@ -542,6 +542,8 @@ ApplicationWindow {
             // without a drag stays a tap, with the script's TapEvent.
             DragHandler {
                 id: lensTouch
+                // Report the pointer only: no target means the stage itself is not dragged.
+                target: null
                 onActiveChanged: {
                     if (active) {
                         window.touchMoved = true
