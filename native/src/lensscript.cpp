@@ -1333,12 +1333,26 @@ const char prelude[] = R"JS(
                 m.fallbackModeEnabled = function () { return !!info.fallbackMode; };
             }
             if (info.type === 'Component.AudioComponent') {
-                // Sound is not played by this engine: the calls are accepted and nothing is heard.
-                var silent = function () { return function () {}; }, never = function () { return function () { return false; }; };
-                m.play = silent; m.stop = silent; m.pause = silent; m.resume = silent; m.setOnFinish = silent;
-                m.isPlaying = never; m.isPaused = never;
-                m.audioTrack = function () { return null; };
-                m.volume = function () { return 1; };
+                // The calls become actions the app plays on the machine's speakers, with the
+                // track's member path and the component's volume and loop setting.
+                var recordSound = function (action, argument) {
+                    if (action === 'play') info.playing = true, info.paused = false;
+                    else if (action === 'stop') info.playing = false, info.paused = false;
+                    else if (action === 'pause') info.paused = true;
+                    else if (action === 'resume') info.paused = false;
+                    audio.push({ component: uid, path: info.path || '', action: action,
+                                 volume: info.volume !== undefined ? +info.volume : 1,
+                                 loop: !!info.loop || (action === 'play' && argument < 0) });
+                };
+                m.play = function () { return function (times) { recordSound('play', times); }; };
+                m.stop = function () { return function () { recordSound('stop'); }; };
+                m.pause = function () { return function () { recordSound('pause'); }; };
+                m.resume = function () { return function () { recordSound('resume'); }; };
+                m.setOnFinish = function () { return function (callback) { info.onFinish = callback; }; };
+                m.isPlaying = function () { return function () { return !!info.playing; }; };
+                m.isPaused = function () { return function () { return !!info.paused; }; };
+                m.audioTrack = function () { return info.audioTrack ? thing(info.audioTrack) : null; };
+                m.volume = function () { return info.volume !== undefined ? +info.volume : 1; };
                 m.position = function () { return 0; };
                 m.duration = function () { return 0; };
             }
@@ -1812,6 +1826,20 @@ const char prelude[] = R"JS(
                     record('property', uid, info.type, name, info.layers);
                     return true;
                 }
+                if (info.type === 'Component.AudioComponent' && name === 'volume' && typeof value === 'number') {
+                    info.volume = value;
+                    audio.push({ component: uid, path: info.path || '', action: 'volume', volume: value, loop: !!info.loop });
+                    return true;
+                }
+                if (info.type === 'Component.AudioComponent' && name === 'audioTrack') {
+                    if (value && value.__uid) {
+                        info.audioTrack = value.__uid;
+                        var track = D.things[value.__uid];
+                        info.path = track && track.path ? track.path : '';
+                    }
+                    values[name] = value;
+                    return true;
+                }
                 if (name === 'enabled' && info.kind === 'object') {
                     var was = values.enabled === undefined ? true : !!values.enabled;
                     values.enabled = !!value;
@@ -2252,7 +2280,7 @@ const char prelude[] = R"JS(
     // objects named for them; 1 is taken to be the Candide centre, the one name left for the gap.
     G.AttachmentPointType = { HeadCenter: 0, CandideCenter: 1, TriangleBarycentric: 2, LeftEyeballCenter: 4, RightEyeballCenter: 5 };
 
-    var events = [], runs = [], current = null, now = 0, delta = 1 / 30;
+    var events = [], runs = [], audio = [], current = null, now = 0, delta = 1 / 30;
     // The clock scripts read (Tween.js times its animations by Date.now) runs with the frames, not
     // with this computer: started at the real time of day, it advances by the frame time. Otherwise how
     // far an animation has got in a picture depends on how fast the frames before it were drawn
@@ -2322,15 +2350,15 @@ const char prelude[] = R"JS(
             if (fired.indexOf(event.type) < 0 && event.callback && event.run.waiting.indexOf(event.type) < 0)
                 event.run.waiting.push(event.type);
         });
-        var fresh = writes;
-        writes = [];
-        return JSON.stringify({ runs: runs, writes: fresh });
+        var fresh = writes, freshAudio = audio;
+        writes = []; audio = [];
+        return JSON.stringify({ runs: runs, writes: fresh, audio: freshAudio });
     }
 
     G.__lensStart = function (json) {
         D = JSON.parse(json);
         writes = []; proxies = {}; passes = {}; state = {}; apis = {}; places = {}; transforms = {}; created = 0; mixers = {}; trackedPlaces = {}; trackedFaces = null;
-        events = []; runs = []; now = D.time; scriptObjects = {}; deferred = [];
+        events = []; runs = []; audio = []; now = D.time; scriptObjects = {}; deferred = [];
         clockStart = RealDate.now(); timeStart = now;
         // Libraries (Tween) define globals other scripts use from their top level. Run
         // those components first, as the original loads files before it runs them; scene
@@ -2354,6 +2382,15 @@ const char prelude[] = R"JS(
             });
         }
         startEntry = runEntry;
+        // A track that starts by itself does so as the Lens starts, to the speakers,
+        // before the scripts can stop it.
+        Object.keys(D.things).forEach(function (uid) {
+            var info = D.things[uid];
+            if (info.type !== 'Component.AudioComponent' || info.enabled === false || !info.autoPlay || !info.path) return;
+            info.playing = true;
+            audio.push({ component: uid, path: info.path, action: 'play',
+                         volume: info.volume !== undefined ? +info.volume : 1, loop: !!info.loop });
+        });
         D.scripts.forEach(function (entry) { if (isLibrary(entry)) runEntry(entry); });
         D.scripts.forEach(function (entry) { if (!isLibrary(entry)) runEntry(entry); });
         fire(['OnEnableEvent']);
@@ -2760,6 +2797,18 @@ struct Description {
                 }
                 if (type == "Component.HairVisual")
                     described.insert("fallbackMode", field(component, "fallbackModeEnabled").value("value").toBool(false));
+                if (type == "Component.AudioComponent") {
+                    const QString track = value(group(component, "audiotrack"), "uid");
+                    described.insert("audioTrack", track);
+                    described.insert("path", filePath(group(assets.value(track), "provider")));
+                    described.insert("volume", field(component, "volume").value("value").toDouble(1));
+                    described.insert("autoPlay", field(component, "autoPlay").value("value").toBool(false));
+                    for (const char *name : {"loop", "looping"})
+                        if (field(component, name).value("value").isBool()) {
+                            described.insert("loop", field(component, name).value("value").toBool());
+                            break;
+                        }
+                }
                 if (type == "Component.Camera") {
                     described.insert("layers", layers(component, "renderLayer"));
                     described.insert("cameraType", field(component, "cameratype").value("value").toInt(0));
@@ -2933,6 +2982,13 @@ LensScriptHost::~LensScriptHost()
 }
 
 // Reads the JSON a prelude entry point left on the stack into `state`.
+QList<LensAudioAction> LensScriptHost::takeAudio()
+{
+    QList<LensAudioAction> out;
+    out.swap(sounds);
+    return out;
+}
+
 bool LensScriptHost::collect(bool ok, QString &error)
 {
     duk_context *context = heap->context;
@@ -2982,6 +3038,12 @@ bool LensScriptHost::collect(bool ok, QString &error)
             state.writes.append(fresh);
         }
     }
+    for (const auto &entry : parsed.value("audio").toArray()) {
+        const auto action = entry.toObject();
+        sounds.append({action.value("component").toString(), action.value("path").toString(),
+                       action.value("action").toString(), float(action.value("volume").toDouble(1)),
+                       action.value("loop").toBool(false)});
+    }
     return true;
 }
 
@@ -3030,6 +3092,8 @@ bool LensScriptHost::start(const QJsonArray &records, const std::function<QByteA
         const QString uid = value(asset, "uid"), type = value(asset, "type");
         description.assets.insert(uid, asset);
         QJsonObject thing{{"kind", "asset"}, {"type", type}, {"name", value(asset, "name")}};
+        if (type == "Asset.AudioTrackAsset")
+            thing.insert("path", filePath(group(asset, "provider")));
         if (type == "Asset.Texture") {
             // A picture file's size, read from its header; other textures are taken to be frame-sized.
             const auto provider = group(asset, "provider");

@@ -59,6 +59,8 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
         item({val("uid", "rm:1"), val("type", "Asset.RenderMesh"), val("name", "Face Mesh")}),
         item({val("uid", "m:2"), val("type", "Asset.Material"), val("name", "Other"),
               grp("passes", {item({grp("properties", {item({val("name", "baseTex"), val("type", "texture"), ref("value", "t:1")})})})})}),
+        item({val("uid", "a:snd"), val("type", "Asset.AudioTrackAsset"), val("name", "Sound"),
+              grp("provider", {val("type", "Provider.FileAudioTrackProvider"), val("filename", "//Resources/sound.mp3")})}),
         item({val("uid", "t:2"), val("type", "Asset.Texture"), val("name", "Picture"),
               grp("provider", {val("type", "Provider.FileTextureProvider"), grp("fileinfo", {val("path", "Files/picture.png")})})}),
         scriptAsset("s:swap", "Files/swap.js"), scriptAsset("s:move", "Files/move.js"), scriptAsset("s:make", "Files/make.js"), scriptAsset("s:madehead", "Files/madehead.js"), scriptAsset("s:lipsfix", "Files/lipsfix.js"), scriptAsset("s:layers", "Files/layers.js"), scriptAsset("s:ontap", "Files/ontap.js"), scriptAsset("s:anim", "Files/anim.js"), scriptAsset("s:faces", "Files/faces.js"), scriptAsset("s:lips", "Files/lips.js"), scriptAsset("s:look", "Files/look.js"), scriptAsset("s:shares", "Files/shares.js"), scriptAsset("s:asks", "Files/asks.js"),
@@ -69,7 +71,7 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
         scriptAsset("s:old", "Files/old.js"), scriptAsset("s:oldmixer", "Files/oldmixer.js"),
         scriptAsset("s:older", "Files/older.js"), scriptAsset("s:prefab", "Files/prefab.js"),
         scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"), scriptAsset("s:child", "Files/childscript.js"), scriptAsset("s:textfill", "Files/textfill.js"), scriptAsset("s:filepick", "Files/filepick.js"), scriptAsset("s:expr", "Files/expr.js"), scriptAsset("s:copy", "Files/copydriver.js"),
-        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:inset", "Files/inset.js"), scriptAsset("s:tween", "Tween/Fake"),
+        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:inset", "Files/inset.js"), scriptAsset("s:audio", "Files/audio.js"), scriptAsset("s:tween", "Tween/Fake"),
         scriptAsset("s:usetween", "Files/usesTween.js"),
     };
     QJsonArray objects{object("o:cam", "Camera",
@@ -286,6 +288,8 @@ static QByteArray sources(const QString &path)
                "st.anchors.setCenter(new vec2(0.5, 0.25));\n";
     if (path == "Files/bad.js")
         return "print('before');\nscript.picture.getTransform().getWorldInverse();\nprint('after');\n";
+    if (path == "Files/audio.js")
+        return "script.audio.play(-1);\nscript.audio.volume = 0.25;\nscript.audio.stop();\n";
     if (path == "Files/inset.js")
         return "script.picture.faceRegionIndices = [58, 25, 26, 111, 6, 112, 59];\n";
     if (path == "Files/handled.js")
@@ -610,6 +614,29 @@ static void arrayWrites()
     check(found, "the array write is recorded as a list");
 }
 
+// The sounds a script asks for: auto-play, play with looping, a volume change and a stop.
+static void audioActions()
+{
+    const QJsonArray audio{input("audio", "Component.AudioComponent", "c:audio")};
+    const auto records = scene({object("o:a", "Sound", {
+        item({val("uid", "c:audio"), val("type", "Component.AudioComponent"), val("isenabled", true),
+              grp("audiotrack", {val("uid", "a:snd")}), val("volume", 0.5), val("autoPlay", true)}),
+        scriptComponent("c:audioscript", "s:audio", {}, audio)})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(records, sources, 0, error), "a script with sound starts");
+    const auto sounds = host.takeAudio();
+    check(sounds.size() >= 4, "the sounds are recorded");
+    if (sounds.size() < 4)
+        return;
+    check(sounds[0].action == "play" && sounds[0].path == "//Resources/sound.mp3" && std::abs(sounds[0].volume - 0.5f) < 1e-6f,
+          "the auto-play track starts with its path and volume");
+    check(sounds[1].action == "play" && sounds[1].loop, "play(-1) asks for a loop");
+    check(sounds[2].action == "volume" && std::abs(sounds[2].volume - 0.25f) < 1e-6f, "the volume change is recorded");
+    check(sounds[3].action == "stop", "the stop is recorded");
+    check(host.takeAudio().isEmpty(), "the sounds are taken once");
+}
+
 // Frames: update events, a delayed callback, and a script that fails part way.
 static void frames()
 {
@@ -765,7 +792,7 @@ static void createdThings()
     check(!find(host.result(), "tappedThere"), "an event made on a created script component waits for its event");
     check(host.tap(0.5, 0.5, error), "a tap is delivered");
     const auto *tapped = find(host.result(), "tappedThere");
-    check(tapped && tapped->value == QJsonArray{1, 0}, "that event fires, and a sound never counts as playing");
+    check(tapped && tapped->value == QJsonArray{1, 1}, "that event fires, and the sound counts as playing after play");
     check(host.result().runs[0].error == "Unsupported API: SceneObject.createComponent of Component.FaceMaskVisual",
           "a component this host does not make is refused by name");
 }
@@ -1471,6 +1498,7 @@ int main()
     prefixedEvents();
     handledEvents();
     arrayWrites();
+    audioActions();
     frames();
     sceneWrites();
     transformWrites();

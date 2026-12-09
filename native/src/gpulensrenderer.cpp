@@ -548,6 +548,7 @@ bool GpuLensRenderer::prepare(double time, QString &error)
         else
             error.clear();
     }
+    drainAudio();
     scriptMs = clock.nsecsElapsed() / 1e6;
     clock.restart();
     const auto enabled = scriptEnabledStates(scriptState);
@@ -634,6 +635,53 @@ QStringList GpuLensRenderer::maskKinds() const
         if (!kinds.contains(kind))
             kinds.append(kind);
     return kinds;
+}
+
+namespace {
+QString soundMember(const QString &path)
+{
+    QStringList parts;
+    for (const QString &part : path.split('/', Qt::SkipEmptyParts)) {
+        if (part == ".")
+            continue;
+        if (part == "..") {
+            if (!parts.isEmpty())
+                parts.removeLast();
+            continue;
+        }
+        parts.append(part);
+    }
+    return parts.join('/');
+}
+} // namespace
+
+void GpuLensRenderer::drainAudio()
+{
+    if (!host)
+        return;
+    const QList<LensAudioAction> actions = host->takeAudio();
+    if (actions.isEmpty())
+        return;
+    QList<LensSound> fresh;
+    for (const LensAudioAction &action : actions) {
+        LensSound sound{action.component, action.path, action.action, action.volume, action.loop, {}};
+        if (sound.action == "play" && !sound.path.isEmpty()) {
+            if (!soundTracks.contains(sound.path))
+                soundTracks.insert(sound.path, archiveMember(archive, soundMember(sound.path).toUtf8(), 64 * 1024 * 1024));
+            sound.data = soundTracks.value(sound.path);
+        }
+        fresh.append(sound);
+    }
+    const std::lock_guard<std::mutex> lock(soundMutex);
+    sounds.append(fresh);
+}
+
+QList<LensSound> GpuLensRenderer::takeSounds()
+{
+    QList<LensSound> out;
+    const std::lock_guard<std::mutex> lock(soundMutex);
+    out.swap(sounds);
+    return out;
 }
 
 void GpuLensRenderer::touch(QPointF position, int phase)
@@ -920,6 +968,7 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
             else
                 error.clear();
         }
+        drainAudio();
     }
     if (!candide.isEmpty()) {
         QList<CandideFit> fits;

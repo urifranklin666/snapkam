@@ -38,6 +38,9 @@
 #include <QGuiApplication>
 #include <QMediaCaptureSession>
 #include <QMediaDevices>
+#include <QAudioOutput>
+#include <QMediaPlayer>
+#include <QSaveFile>
 #include <QPainter>
 #include <QPointer>
 #include <QProcess>
@@ -141,6 +144,7 @@ public:
             rendering = false;
             if (activeGeneration == sourceGeneration)
                 publishFrame(rendered.result());
+            playSounds();
             if (!pendingFrame.isNull())
                 startRender();
         });
@@ -149,6 +153,7 @@ public:
             if (result.renderer) {
                 // An in-flight frame keeps its old renderer until the job finishes.
                 ++sourceGeneration;
+                clearSounds();
                 renderer = std::move(result.renderer);
                 activeLens = pendingName.isEmpty() ? std::move(result.name) : pendingName;
                 activePath = pendingPath;
@@ -487,6 +492,76 @@ public:
             renderer->touch(QPointF(x, y), phase);
     }
 
+    // The Lens's sounds: an AudioComponent's track is written once to the cache
+    // and played from there; stop, pause, resume and volume follow the scripts.
+    void playSounds()
+    {
+        if (!renderer)
+            return;
+        const QList<LensSound> sounds = renderer->takeSounds();
+        for (const LensSound &sound : sounds) {
+            QMediaPlayer *player = soundPlayers.value(sound.component);
+            if (sound.action == "play") {
+                if (!player) {
+                    player = new QMediaPlayer(this);
+                    auto *output = new QAudioOutput(this);
+                    player->setAudioOutput(output);
+                    soundPlayers.insert(sound.component, player);
+                    soundOutputs.insert(sound.component, output);
+                }
+                if (!sound.data.isEmpty()) {
+                    const QString file = cacheSound(sound);
+                    if (!file.isEmpty() && player->source() != QUrl::fromLocalFile(file))
+                        player->setSource(QUrl::fromLocalFile(file));
+                }
+                if (QAudioOutput *output = soundOutputs.value(sound.component))
+                    output->setVolume(qBound(0.0f, sound.volume, 1.0f));
+                player->setLoops(sound.loop ? QMediaPlayer::Infinite : 1);
+                player->play();
+            } else if (sound.action == "stop") {
+                if (player)
+                    player->stop();
+            } else if (sound.action == "pause") {
+                if (player)
+                    player->pause();
+            } else if (sound.action == "resume") {
+                if (player)
+                    player->play();
+            } else if (sound.action == "volume") {
+                if (QAudioOutput *output = soundOutputs.value(sound.component))
+                    output->setVolume(qBound(0.0f, sound.volume, 1.0f));
+            }
+        }
+    }
+    // The bytes of a sound, in a file the player can read; empty if it cannot be written.
+    QString cacheSound(const LensSound &sound)
+    {
+        const QString folder = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/lens-audio";
+        QDir().mkpath(folder);
+        const QByteArray hash = QCryptographicHash::hash(sound.data, QCryptographicHash::Sha1).toHex();
+        const QString suffix = QFileInfo(sound.path).suffix();
+        const QString file = QDir(folder).filePath(QString::fromLatin1(hash) + (suffix.isEmpty() ? QString() : "." + suffix));
+        if (QFile::exists(file))
+            return file;
+        QSaveFile out(file);
+        if (!out.open(QIODevice::WriteOnly) || out.write(sound.data) != sound.data.size() || !out.commit())
+            return QString();
+        return file;
+    }
+    void stopSounds()
+    {
+        for (QMediaPlayer *player : std::as_const(soundPlayers))
+            player->stop();
+    }
+    void clearSounds()
+    {
+        stopSounds();
+        qDeleteAll(soundPlayers);
+        soundPlayers.clear();
+        qDeleteAll(soundOutputs);
+        soundOutputs.clear();
+    }
+
     // Puts the Lens of the last session back on, when none was asked for.
     Q_INVOKABLE void restoreLastLens()
     {
@@ -502,6 +577,7 @@ public:
     {
         if (importPending)
             return;
+        stopSounds();
         ++sourceGeneration;
         renderer = std::make_shared<LensRenderer>(renderer->frameSize());
         activeLens.clear();
@@ -1053,6 +1129,8 @@ private:
     QFileSystemWatcher effectWatch;
     std::shared_ptr<LensRenderer> renderer;
     LensDiscover *discoverEngine = nullptr;
+    QHash<QString, QMediaPlayer *> soundPlayers;
+    QHash<QString, QAudioOutput *> soundOutputs;
     QString activeLens, importStatus;
     QString activePath, pendingPath, pendingName;
     QVariantList catalog;
@@ -1250,6 +1328,7 @@ public:
     void resetTracking() override { lens.resetTracking(); }
     void tap(QPointF position) override { lens.tap(position); }
     void touch(QPointF position, int phase) override { lens.touch(position, phase); }
+    QList<LensSound> takeSounds() override { return lens.takeSounds(); }
     QString status() const override { return note; }
 
 private:

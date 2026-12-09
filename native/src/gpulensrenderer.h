@@ -9,6 +9,7 @@
 #include "candidefit.h"
 #include "faceevents.h"
 #include "facemeshfit.h"
+#include "lenssound.h"
 #include "facemesh.h"
 #include "facetracker.h"
 #include "gpupass.h"
@@ -115,6 +116,8 @@ public:
     void tap(QPointF position);
     // A raw touch: phase 0 starts, 1 moves, 2 ends.
     void touch(QPointF position, int phase);
+    // Sounds the scripts asked for since the last call (see lenssound.h).
+    QList<LensSound> takeSounds();
     // Mask kinds the cameras of the last drawn frame asked for.
     QStringList maskKinds() const;
     QString rendererName() const { return runner.renderer(); }
@@ -228,6 +231,11 @@ private:
     std::mutex tapMutex;
     QList<QPointF> taps; // waiting for the next frame
     QList<std::pair<QPointF, int>> touches; // and raw touches, by phase
+    // Sounds the scripts asked for, and the tracks already read from the archive.
+    std::mutex soundMutex;
+    QList<LensSound> sounds;
+    QHash<QString, QByteArray> soundTracks;
+    void drainAudio();
     GpuLensReport lastReport;
     double scriptMs = 0, resolveMs = 0;
     double lastScriptTime = -1;

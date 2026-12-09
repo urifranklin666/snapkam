@@ -51,6 +51,17 @@ struct LensScriptWrite {
     bool applied = false;
 };
 
+// A sound a script asked for: its component, the archive member holding the
+// track, what to do (play, stop, pause, resume, volume), and the component's
+// volume and loop setting. The app turns these into playback.
+struct LensAudioAction {
+    QString component;
+    QString path;
+    QString action;
+    float volume = 1;
+    bool loop = false;
+};
+
 struct LensScriptResult {
     QList<LensScriptRun> runs;
     QList<LensScriptWrite> writes;
@@ -109,12 +120,15 @@ public:
     QHash<QString, QHash<QString, QList<float>>> modelInputs();
     // Every script's current status, and every write so far in the order made.
     LensScriptResult &result() { return state; }
+    // The sounds asked for since the last call, in order.
+    QList<LensAudioAction> takeAudio();
 
 private:
     struct Heap;
     bool collect(bool ok, QString &error);
     Heap *heap;
     LensScriptResult state;
+    QList<LensAudioAction> sounds;
 };
 
 // start() alone, for callers that only need the startup writes.
