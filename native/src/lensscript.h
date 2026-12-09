@@ -10,6 +10,8 @@
 #include <QPointF>
 #include <QString>
 #include <QStringList>
+#include "lenshint.h"
+
 #include <functional>
 
 struct LensDrawList;
@@ -122,6 +124,8 @@ public:
     LensScriptResult &result() { return state; }
     // The sounds asked for since the last call, in order.
     QList<LensAudioAction> takeAudio();
+    // The hints asked for since the last call, in order.
+    QList<LensHint> takeHints();
 
 private:
     struct Heap;
@@ -129,6 +133,7 @@ private:
     Heap *heap;
     LensScriptResult state;
     QList<LensAudioAction> sounds;
+    QList<LensHint> hints;
 };
 
 // start() alone, for callers that only need the startup writes.

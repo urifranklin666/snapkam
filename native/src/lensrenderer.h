@@ -3,6 +3,7 @@
 #include "colorlut.h"
 #include "facetracker.h"
 #include "lenssound.h"
+#include "lenshint.h"
 
 #include <functional>
 #include <memory>
@@ -21,6 +22,8 @@ struct LensEngine {
     virtual void touch(QPointF position, int phase) { Q_UNUSED(position); Q_UNUSED(phase); }
     // Sounds the Lens's scripts asked for since the last call.
     virtual QList<LensSound> takeSounds() { return {}; }
+    // Hint captions the Lens's scripts asked for since the last call.
+    virtual QList<LensHint> takeHints() { return {}; }
     virtual QString status() const = 0;
 };
 using LensEngineFactory = std::function<std::unique_ptr<LensEngine>(
@@ -60,6 +63,10 @@ public:
     QList<LensSound> takeSounds()
     {
         return engine ? engine->takeSounds() : QList<LensSound>();
+    }
+    QList<LensHint> takeHints()
+    {
+        return engine ? engine->takeHints() : QList<LensHint>();
     }
     // When set, loadArchive hands the Lens to this engine and the CPU effects are not used.
     static inline LensEngineFactory engineFactory;

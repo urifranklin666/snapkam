@@ -10,6 +10,7 @@
 #include "faceevents.h"
 #include "facemeshfit.h"
 #include "lenssound.h"
+#include "lenshint.h"
 #include "facemesh.h"
 #include "facetracker.h"
 #include "gpupass.h"
@@ -118,6 +119,8 @@ public:
     void touch(QPointF position, int phase);
     // Sounds the scripts asked for since the last call (see lenssound.h).
     QList<LensSound> takeSounds();
+    // Hint captions the scripts asked for since the last call (see lenshint.h).
+    QList<LensHint> takeHints();
     // Mask kinds the cameras of the last drawn frame asked for.
     QStringList maskKinds() const;
     QString rendererName() const { return runner.renderer(); }
@@ -234,6 +237,7 @@ private:
     // Sounds the scripts asked for, and the tracks already read from the archive.
     std::mutex soundMutex;
     QList<LensSound> sounds;
+    QList<LensHint> hints;
     QHash<QString, QByteArray> soundTracks;
     void drainAudio();
     GpuLensReport lastReport;

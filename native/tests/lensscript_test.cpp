@@ -71,7 +71,7 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
         scriptAsset("s:old", "Files/old.js"), scriptAsset("s:oldmixer", "Files/oldmixer.js"),
         scriptAsset("s:older", "Files/older.js"), scriptAsset("s:prefab", "Files/prefab.js"),
         scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"), scriptAsset("s:child", "Files/childscript.js"), scriptAsset("s:textfill", "Files/textfill.js"), scriptAsset("s:filepick", "Files/filepick.js"), scriptAsset("s:expr", "Files/expr.js"), scriptAsset("s:copy", "Files/copydriver.js"),
-        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:inset", "Files/inset.js"), scriptAsset("s:audio", "Files/audio.js"), scriptAsset("s:tween", "Tween/Fake"),
+        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:inset", "Files/inset.js"), scriptAsset("s:audio", "Files/audio.js"), scriptAsset("s:hint", "Files/hint.js"), scriptAsset("s:tween", "Tween/Fake"),
         scriptAsset("s:usetween", "Files/usesTween.js"),
     };
     QJsonArray objects{object("o:cam", "Camera",
@@ -288,6 +288,12 @@ static QByteArray sources(const QString &path)
                "st.anchors.setCenter(new vec2(0.5, 0.25));\n";
     if (path == "Files/bad.js")
         return "print('before');\nscript.picture.getTransform().getWorldInverse();\nprint('after');\n";
+    if (path == "Files/hint.js")
+        return "script.hints.showHint('lens_hint_open_your_mouth', 2.5);\nscript.hints.hideHint('lens_hint_open_your_mouth');\n"
+               "script.getSceneObject().createComponent('Component.HintsComponent').showHint('lens_hint_tap', 1.5);\n"
+               "script.createEvent('CameraFrontEvent').bind(function () {\n"
+               "    script.getSceneObject().createComponent('Component.HintsComponent').showHint('lens_hint_blink', 2.0);\n"
+               "});\n";
     if (path == "Files/audio.js")
         return "script.audio.play(-1);\nscript.audio.volume = 0.25;\nscript.audio.stop();\n";
     if (path == "Files/inset.js")
@@ -635,6 +641,27 @@ static void audioActions()
     check(sounds[2].action == "volume" && std::abs(sounds[2].volume - 0.25f) < 1e-6f, "the volume change is recorded");
     check(sounds[3].action == "stop", "the stop is recorded");
     check(host.takeAudio().isEmpty(), "the sounds are taken once");
+}
+
+// A Lens's HintsComponent calls become captions for the window.
+static void hintActions()
+{
+    const QJsonArray inputs{input("hints", "Component.HintsComponent", "c:hints")};
+    const auto records = scene({object("o:h", "Hints", {
+        item({val("uid", "c:hints"), val("type", "Component.HintsComponent"), val("isenabled", true)}),
+        scriptComponent("c:hintscript", "s:hint", {}, inputs)})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(records, sources, 0, error), "a script with hints starts");
+    const auto hints = host.takeHints();
+    check(hints.size() == 4, "the show, hide, a made component's show and the camera event's are recorded");
+    if (hints.size() < 4)
+        return;
+    check(hints[0].action == "show" && hints[0].id == "lens_hint_open_your_mouth" && std::abs(hints[0].seconds - 2.5) < 1e-9,
+          "the show names its hint and duration");
+    check(hints[1].action == "hide" && hints[1].id == "lens_hint_open_your_mouth", "the hide names its hint");
+    check(hints[2].action == "show" && hints[2].id == "lens_hint_tap", "a HintsComponent a script makes shows too");
+    check(hints[3].action == "show" && hints[3].id == "lens_hint_blink", "a camera event's hint is recorded");
 }
 
 // Frames: update events, a delayed callback, and a script that fails part way.
@@ -1499,6 +1526,7 @@ int main()
     handledEvents();
     arrayWrites();
     audioActions();
+    hintActions();
     frames();
     sceneWrites();
     transformWrites();

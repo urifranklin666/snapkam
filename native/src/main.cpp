@@ -114,6 +114,9 @@ class CameraController : public QObject
     Q_PROPERTY(QStringList recentIds READ recentIds NOTIFY marksChanged)
     Q_PROPERTY(QString lensCreator READ lensCreator NOTIFY lensChanged)
     Q_PROPERTY(QString lensPath READ lensPath NOTIFY lensChanged)
+    // The client's hint caption ("OPEN YOUR MOUTH"), from the Lens's HintsComponent.
+    Q_PROPERTY(QString lensHint READ lensHint NOTIFY hintChanged)
+    Q_PROPERTY(bool lensHintVisible READ lensHintVisible NOTIFY hintChanged)
     Q_PROPERTY(bool gpuEngine READ gpuEngine CONSTANT)
     // V4L2 loopback devices found on this machine ("/dev/videoN"), their names
     // for display, and the one the virtual camera writes to.
@@ -139,12 +142,19 @@ public:
           gradeAmount(renderer->colorIntensity), retouchAmount(renderer->retouchIntensity)
     {
         animationClock.start();
+        hintTimer.setSingleShot(true);
+        connect(&hintTimer, &QTimer::timeout, this, [this] {
+            hintShown = false;
+            currentHint.clear();
+            emit hintChanged();
+        });
         renderThread.setMaxThreadCount(1);
         connect(&rendered, &QFutureWatcher<QImage>::finished, this, [this] {
             rendering = false;
             if (activeGeneration == sourceGeneration)
                 publishFrame(rendered.result());
             playSounds();
+            showHints();
             if (!pendingFrame.isNull())
                 startRender();
         });
@@ -562,6 +572,72 @@ public:
         soundOutputs.clear();
     }
 
+    // The client's hint captions: the Lens's HintsComponent asks for an id; the
+    // window shows the text until hideHint or the duration runs out.
+    void showHints()
+    {
+        if (!renderer)
+            return;
+        const QList<LensHint> hints = renderer->takeHints();
+        for (const LensHint &hint : hints) {
+            if (hint.action == "hide") {
+                if (hint.id.isEmpty() || hint.id == currentHint) {
+                    currentHint.clear();
+                    hintTimer.stop();
+                    hintShown = false;
+                    emit hintChanged();
+                }
+                continue;
+            }
+            if (hint.action != "show" || hint.id.isEmpty())
+                continue;
+            if (qEnvironmentVariableIsSet("SNAPCAM_DEBUG_HINTS"))
+                fprintf(stderr, "app hint: %s -> %s\n", qPrintable(hint.id), qPrintable(hintText(hint.id)));
+            currentHint = hint.id;
+            shownHint = hintText(hint.id);
+            hintShown = !shownHint.isEmpty();
+            if (hint.seconds > 0)
+                hintTimer.start(int(qBound(0.5, hint.seconds, 30.0) * 1000));
+            else
+                hintTimer.stop();
+            emit hintChanged();
+        }
+    }
+    static QString hintText(const QString &id)
+    {
+        static const QHash<QString, QString> known{
+            {"lens_hint_open_your_mouth", "OPEN YOUR MOUTH"},
+            {"lens_hint_raise_your_eyebrows", "RAISE YOUR EYEBROWS"},
+            {"lens_hint_raise_your_eyebrows_again", "RAISE YOUR EYEBROWS AGAIN"},
+            {"lens_hint_now_raise_your_eyebrows", "NOW RAISE YOUR EYEBROWS"},
+            {"lens_hint_keep_raising_your_eyebrows", "KEEP RAISING YOUR EYEBROWS"},
+            {"lens_hint_raise_eyebrows_or_open_mouth", "RAISE YOUR EYEBROWS OR OPEN YOUR MOUTH"},
+            {"lens_hint_raise_your_eyebrows_to_start_the_game", "RAISE YOUR EYEBROWS TO START"},
+            {"lens_hint_open_your_mouth_again", "OPEN YOUR MOUTH AGAIN"},
+            {"lens_hint_now_open_your_mouth", "NOW OPEN YOUR MOUTH"},
+            {"lens_hint_tap", "TAP"}, {"lens_hint_kiss", "KISS"}, {"lens_hint_kiss_again", "KISS AGAIN"},
+            {"lens_hint_now_kiss", "NOW KISS"}, {"lens_hint_blow_a_kiss", "BLOW A KISS"},
+            {"lens_hint_blow_a_kiss_voice_chang", "BLOW A KISS"}, {"lens_hint_smile", "SMILE"},
+            {"lens_hint_smile_again", "SMILE AGAIN"}, {"lens_hint_now_smile", "NOW SMILE"},
+            {"lens_hint_do_not_smile", "DON'T SMILE"}, {"lens_hint_blink", "BLINK"},
+            {"lens_hint_find_face", "FIND A FACE"}, {"lens_hint_draw_with_your_finger", "DRAW WITH YOUR FINGER"},
+            {"lens_hint_look_up", "LOOK UP"}, {"lens_hint_look_around", "LOOK AROUND"},
+            {"lens_hint_swap_camera", "SWAP CAMERA"}, {"lens_hint_try_rear_camera", "TRY THE REAR CAMERA"},
+            {"lens_hint_try_friend", "TRY WITH A FRIEND"}, {"lens_hint_do_not_try_with_a_friend", "DON'T TRY WITH A FRIEND"},
+            {"lens_hint_make_some_noise", "MAKE SOME NOISE"}, {"lens_hint_voice_changer", "TRY THE VOICE CHANGER"},
+            {"lens_hint_face_swap", "SWAP FACES"}, {"lens_hint_face_swap_camera_roll", "PICK A PHOTO"},
+        };
+        if (known.contains(id))
+            return known.value(id);
+        QString text = id;
+        if (text.startsWith("lens_hint_"))
+            text.remove(0, 10);
+        text.replace('_', ' ');
+        return text.toUpper();
+    }
+    QString lensHint() const { return hintShown ? shownHint : QString(); }
+    bool lensHintVisible() const { return hintShown; }
+
     // Puts the Lens of the last session back on, when none was asked for.
     Q_INVOKABLE void restoreLastLens()
     {
@@ -973,6 +1049,7 @@ signals:
     void effectStatusChanged();
     void retouchIntensityChanged();
     void lensChanged();
+    void hintChanged();
     void importChanged();
     void lensesChanged();
     void marksChanged();
@@ -1131,6 +1208,9 @@ private:
     LensDiscover *discoverEngine = nullptr;
     QHash<QString, QMediaPlayer *> soundPlayers;
     QHash<QString, QAudioOutput *> soundOutputs;
+    QString currentHint, shownHint;
+    bool hintShown = false;
+    QTimer hintTimer;
     QString activeLens, importStatus;
     QString activePath, pendingPath, pendingName;
     QVariantList catalog;
@@ -1329,6 +1409,7 @@ public:
     void tap(QPointF position) override { lens.tap(position); }
     void touch(QPointF position, int phase) override { lens.touch(position, phase); }
     QList<LensSound> takeSounds() override { return lens.takeSounds(); }
+    QList<LensHint> takeHints() override { return lens.takeHints(); }
     QString status() const override { return note; }
 
 private:

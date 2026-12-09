@@ -882,6 +882,30 @@ ApplicationWindow {
                     onClicked: backend.clearLens()
                 }
             }
+            // The client's hint caption ("OPEN YOUR MOUTH"), asked for by the Lens.
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: Math.max(100, nameplate.height + 42)
+                visible: backend.lensHintVisible
+                radius: 14
+                color: "#c4101114"
+                border.width: 1
+                border.color: "#33ffffff"
+                implicitWidth: hintLabel.implicitWidth + 36
+                implicitHeight: hintLabel.implicitHeight + 20
+                Label {
+                    id: hintLabel
+                    anchors.centerIn: parent
+                    text: backend.lensHint
+                    color: "white"
+                    font.pixelSize: 22
+                    font.weight: Font.Bold
+                    font.letterSpacing: 0.6
+                    style: Text.Raised
+                    styleColor: "#99000000"
+                }
+            }
         }
 
         // ---- The Lens browser ----

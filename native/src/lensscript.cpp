@@ -1241,9 +1241,20 @@ const char prelude[] = R"JS(
                 m.getScale = function () { return function () { return new vec3(1, 1, 1); }; };
             }
             if (info.type === 'Component.HintsComponent') {
-                // Hints are the phone app's own captions ("open your mouth"); none are shown here.
-                m.showHint = function () { return function () { return false; }; };
-                m.hideHint = function () { return function () { return false; }; };
+                // The app's window shows the caption; the id names it.
+                m.showHint = function () {
+                    return function (id, seconds) {
+                        var hint = String(id === undefined || id === null ? '' : id);
+                        if (hint) hints.push({ action: 'show', id: hint, seconds: +seconds || 0 });
+                        return true;
+                    };
+                };
+                m.hideHint = function () {
+                    return function (id) {
+                        hints.push({ action: 'hide', id: String(id === undefined || id === null ? '' : id), seconds: 0 });
+                        return true;
+                    };
+                };
             }
             if (info.type === 'Component.DeviceTracking') {
                 // A desktop camera does not turn: the device stands upright and still.
@@ -2280,7 +2291,7 @@ const char prelude[] = R"JS(
     // objects named for them; 1 is taken to be the Candide centre, the one name left for the gap.
     G.AttachmentPointType = { HeadCenter: 0, CandideCenter: 1, TriangleBarycentric: 2, LeftEyeballCenter: 4, RightEyeballCenter: 5 };
 
-    var events = [], runs = [], audio = [], current = null, now = 0, delta = 1 / 30;
+    var events = [], runs = [], audio = [], hints = [], current = null, now = 0, delta = 1 / 30;
     // The clock scripts read (Tween.js times its animations by Date.now) runs with the frames, not
     // with this computer: started at the real time of day, it advances by the frame time. Otherwise how
     // far an animation has got in a picture depends on how fast the frames before it were drawn
@@ -2350,15 +2361,15 @@ const char prelude[] = R"JS(
             if (fired.indexOf(event.type) < 0 && event.callback && event.run.waiting.indexOf(event.type) < 0)
                 event.run.waiting.push(event.type);
         });
-        var fresh = writes, freshAudio = audio;
-        writes = []; audio = [];
-        return JSON.stringify({ runs: runs, writes: fresh, audio: freshAudio });
+        var fresh = writes, freshAudio = audio, freshHints = hints;
+        writes = []; audio = []; hints = [];
+        return JSON.stringify({ runs: runs, writes: fresh, audio: freshAudio, hints: freshHints });
     }
 
     G.__lensStart = function (json) {
         D = JSON.parse(json);
         writes = []; proxies = {}; passes = {}; state = {}; apis = {}; places = {}; transforms = {}; created = 0; mixers = {}; trackedPlaces = {}; trackedFaces = null;
-        events = []; runs = []; audio = []; now = D.time; scriptObjects = {}; deferred = [];
+        events = []; runs = []; audio = []; hints = []; now = D.time; scriptObjects = {}; deferred = [];
         clockStart = RealDate.now(); timeStart = now;
         // Libraries (Tween) define globals other scripts use from their top level. Run
         // those components first, as the original loads files before it runs them; scene
@@ -2982,6 +2993,13 @@ LensScriptHost::~LensScriptHost()
 }
 
 // Reads the JSON a prelude entry point left on the stack into `state`.
+QList<LensHint> LensScriptHost::takeHints()
+{
+    QList<LensHint> out;
+    out.swap(hints);
+    return out;
+}
+
 QList<LensAudioAction> LensScriptHost::takeAudio()
 {
     QList<LensAudioAction> out;
@@ -3043,6 +3061,17 @@ bool LensScriptHost::collect(bool ok, QString &error)
         sounds.append({action.value("component").toString(), action.value("path").toString(),
                        action.value("action").toString(), float(action.value("volume").toDouble(1)),
                        action.value("loop").toBool(false)});
+    }
+    for (const auto &entry : parsed.value("hints").toArray()) {
+        const auto hint = entry.toObject();
+        hints.append({hint.value("action").toString(), hint.value("id").toString(), hint.value("seconds").toDouble(0)});
+    }
+    if (qEnvironmentVariableIsSet("SNAPCAM_DEBUG_HINTS")) {
+        fprintf(stderr, "host hints now %d; runs:", int(hints.size()));
+        for (const auto &run : state.runs)
+            if (!run.error.isEmpty())
+                fprintf(stderr, " [%s: %s]", qPrintable(run.object), qPrintable(run.error));
+        fprintf(stderr, "\n");
     }
     return true;
 }

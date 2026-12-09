@@ -660,7 +660,8 @@ void GpuLensRenderer::drainAudio()
     if (!host)
         return;
     const QList<LensAudioAction> actions = host->takeAudio();
-    if (actions.isEmpty())
+    const QList<LensHint> hintActions = host->takeHints();
+    if (actions.isEmpty() && hintActions.isEmpty())
         return;
     QList<LensSound> fresh;
     for (const LensAudioAction &action : actions) {
@@ -672,8 +673,12 @@ void GpuLensRenderer::drainAudio()
         }
         fresh.append(sound);
     }
+    if (qEnvironmentVariableIsSet("SNAPCAM_DEBUG_HINTS"))
+        for (const LensHint &hint : hintActions)
+            fprintf(stderr, "hint: %s %s %.2f\n", qPrintable(hint.action), qPrintable(hint.id), hint.seconds);
     const std::lock_guard<std::mutex> lock(soundMutex);
     sounds.append(fresh);
+    hints.append(hintActions);
 }
 
 QList<LensSound> GpuLensRenderer::takeSounds()
@@ -681,6 +686,14 @@ QList<LensSound> GpuLensRenderer::takeSounds()
     QList<LensSound> out;
     const std::lock_guard<std::mutex> lock(soundMutex);
     out.swap(sounds);
+    return out;
+}
+
+QList<LensHint> GpuLensRenderer::takeHints()
+{
+    QList<LensHint> out;
+    const std::lock_guard<std::mutex> lock(soundMutex);
+    out.swap(hints);
     return out;
 }
 
