@@ -8,8 +8,8 @@ SOURCES += src/lenslink.cpp src/lensmanager.cpp src/lensdiscover.cpp src/effects
 HEADERS += src/lenslink.h src/lensmanager.h src/lensdiscover.h src/effectstage.h src/platformpaths.h src/resourcefetch.h
 SOURCES += src/shaderpreprocessor.cpp src/lensshader.cpp
 HEADERS += src/shaderpreprocessor.h src/lensshader.h
-SOURCES += src/gpucontext.cpp src/gpupass.cpp src/lensmaterial.cpp src/lensrenderplan.cpp src/lensscript.cpp src/gpulensrenderer.cpp src/segmenter.cpp src/pipehelper.cpp src/candide.cpp src/candidefit.cpp src/lensmesh.cpp src/lensrig.cpp src/facemeshfit.cpp src/ownfacefit.cpp src/ownmeshv3.cpp
-HEADERS += src/gpucontext.h src/gpupass.h src/lensmaterial.h src/lensrenderplan.h src/lensscript.h src/lensanimation.h src/gpulensrenderer.h src/segmenter.h src/facetrack.h src/pipehelper.h src/candide.h src/candidefit.h src/lensmesh.h src/facestretch.h src/ownexpressions.h src/lensrig.h src/trackedfacemesh.h src/facemeshfit.h src/faceevents.h src/faceinset.h src/lenshair.h src/hairhide.h src/dnnmodel.h src/baldhead.h src/facetexture.h src/ownfacefit.h src/ownmeshv3.h src/scriptmodel.h
+SOURCES += src/gpucontext.cpp src/gpupass.cpp src/lensmaterial.cpp src/lenstext.cpp src/lensrenderplan.cpp src/lensscript.cpp src/gpulensrenderer.cpp src/segmenter.cpp src/pipehelper.cpp src/candide.cpp src/candidefit.cpp src/lensmesh.cpp src/lensrig.cpp src/facemeshfit.cpp src/ownfacefit.cpp src/ownmeshv3.cpp
+HEADERS += src/gpucontext.h src/gpupass.h src/lensmaterial.h src/lenstext.h src/lensrenderplan.h src/lensscript.h src/lensanimation.h src/gpulensrenderer.h src/segmenter.h src/facetrack.h src/pipehelper.h src/candide.h src/candidefit.h src/lensmesh.h src/facestretch.h src/ownexpressions.h src/lensrig.h src/trackedfacemesh.h src/facemeshfit.h src/faceevents.h src/faceinset.h src/lenshair.h src/hairhide.h src/dnnmodel.h src/baldhead.h src/facetexture.h src/ownfacefit.h src/ownmeshv3.h src/scriptmodel.h
 CONFIG += link_pkgconfig
 PKGCONFIG += libarchive libzstd egl glesv2 duktape
 

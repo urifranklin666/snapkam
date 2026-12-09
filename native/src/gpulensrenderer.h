@@ -11,6 +11,7 @@
 #include "facemeshfit.h"
 #include "lenssound.h"
 #include "lenshint.h"
+#include "lensphoto.h"
 #include "facemesh.h"
 #include "facetracker.h"
 #include "gpupass.h"
@@ -119,8 +120,16 @@ public:
     void touch(QPointF position, int phase);
     // Sounds the scripts asked for since the last call (see lenssound.h).
     QList<LensSound> takeSounds();
+    // Whether the Lens's materials take a picture from the user (ImagePicker).
+    bool needsPhoto() const { return imagePicker; }
+    // The picture the user chose for a texture; an empty one clears it and the next frame re-resolves.
+    void setPickedImage(const QString &texture, const QImage &image);
     // Hint captions the scripts asked for since the last call (see lenshint.h).
     QList<LensHint> takeHints();
+    // Picture-picker requests the scripts asked for since the last call (see lensphoto.h).
+    QList<LensPhotoRequest> takePhotos();
+    // Tell the script the user chose a picture for this texture.
+    void imagePicked(const QString &texture);
     // Mask kinds the cameras of the last drawn frame asked for.
     QStringList maskKinds() const;
     QString rendererName() const { return runner.renderer(); }
@@ -238,6 +247,10 @@ private:
     std::mutex soundMutex;
     QList<LensSound> sounds;
     QList<LensHint> hints;
+    QList<LensPhotoRequest> photos;
+    QList<QString> pickedPhotos; // textures whose picture the app chose, for the next prepare
+    bool imagePicker = false;
+    int resolvedPicked = -1;
     QHash<QString, QByteArray> soundTracks;
     void drainAudio();
     GpuLensReport lastReport;

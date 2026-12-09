@@ -1,4 +1,6 @@
 #include "lensscript.h"
+
+#include <QtMath>
 #include "dnnmodel.h"
 
 #include "lensmaterial.h"
@@ -1003,15 +1005,34 @@ const char prelude[] = R"JS(
                 m.bindingPoint = function () { return state[uid + ':binding'] || new vec2(0.5, 0.5); };
             }
             if (info.type === 'Component.Text') {
-                // Outline and drop shadow colours a text script may read or set; the
-                // engine's text drawing keeps its own.
+                // What the scene stores, until a script sets it. The colours and switches below are
+                // objects a script changes in place, so what they hold is compared after every
+                // script step (textStyles) and passed on when it differs.
+                m.text = function () { return info.text !== undefined ? info.text : ''; };
+                m.size = function () { return info.size !== undefined ? info.size : 48; };
+                ['horizontalAlignment', 'verticalAlignment', 'horizontalOverflow', 'verticalOverflow', 'letterSpacing'].forEach(function (name) {
+                    m[name] = function () { return info[name] !== undefined ? info[name] : 0; };
+                });
+                m.sizeToFit = function () { return !!info.sizeToFit; };
+                var colourOf = function (stored, fallback) {
+                    var c = stored && stored.length === 4 ? stored : fallback;
+                    return new vec4(c[0], c[1], c[2], c[3]);
+                };
                 var textSettings = function (name) {
-                    return state[uid + ':' + name] || (state[uid + ':' + name] = {
-                        enabled: true, size: 0.05,
-                        fill: { color: new vec4(0, 0, 0, 1), enabled: true },
-                        outline: { color: new vec4(0, 0, 0, 1), enabled: true },
-                        shadow: { color: new vec4(0, 0, 0, 1), enabled: true }
-                    });
+                    var held = state[uid + ':' + name];
+                    if (held) return held;
+                    var stored = (info.textStyle || {})[name] || {};
+                    var fill = { color: colourOf(stored.color, [0, 0, 0, 1]), mode: 0, enabled: true };
+                    var offset = stored.offset && stored.offset.length === 2 ? stored.offset : [0, 0];
+                    held = state[uid + ':' + name] = {
+                        enabled: stored.enabled !== undefined ? !!stored.enabled : false,
+                        size: stored.size !== undefined ? stored.size : 0.05,
+                        offset: new vec2(offset[0], offset[1]),
+                        fill: fill, outline: fill, shadow: fill
+                    };
+                    textStyles[uid] = info;
+                    textStylesSent[uid] = JSON.stringify(textStyleOf(uid)); // as the scene has it
+                    return held;
                 };
                 m.outlineSettings = function () { return textSettings('outlineSettings'); };
                 m.dropshadowSettings = function () { return textSettings('dropshadowSettings'); };
@@ -1022,9 +1043,11 @@ const char prelude[] = R"JS(
                 m.textFill = function () {
                     var fill = state[uid + ':textFill'];
                     if (!fill) {
-                        fill = new vec4(1, 1, 1, 1);
+                        fill = colourOf((info.textStyle || {}).fill, [1, 1, 1, 1]);
                         fill.color = fill;
                         state[uid + ':textFill'] = fill;
+                        textStyles[uid] = info;
+                        textStylesSent[uid] = JSON.stringify(textStyleOf(uid)); // as the scene has it
                     }
                     return fill;
                 };
@@ -1149,8 +1172,10 @@ const char prelude[] = R"JS(
                 ['fov', 'size', 'near', 'far'].forEach(function (name) {
                     if (info[name] !== undefined) m[name] = function () { return info[name]; };
                 });
-                m.fov = function () { return info.fov !== undefined ? info.fov : 60; };
+                // Scripts read and set the field of view in radians; the scene stores degrees.
+                m.fov = function () { return (info.fov !== undefined ? info.fov : 60) * Math.PI / 180; };
                 m.aspect = function () { return 1280 / 720; };
+                m.devicePropertyUsage = function () { return info.deviceProperty !== undefined ? info.deviceProperty : 3; };
             }
             // Which face it belongs to, as the scene has it. A script's change is recorded and not followed.
             if (info.faceIndex !== undefined) m.faceIndex = function () { return info.faceIndex; };
@@ -1584,6 +1609,13 @@ const char prelude[] = R"JS(
             m.setParent = function () {
                 return function (parent) {
                     var uidOf = parent && parent.__uid !== undefined ? parent.__uid : null;
+                    if (uidOf === (info.parent || null)) return;
+                    // Out of the old parent's children (or the scene's roots) and into the new one's.
+                    var leave = info.parent && D.things[info.parent] ? D.things[info.parent].children : D.roots;
+                    var at = leave ? leave.indexOf(uid) : -1;
+                    if (at >= 0) leave.splice(at, 1);
+                    var join = uidOf && D.things[uidOf] ? D.things[uidOf].children : D.roots;
+                    if (join && join.indexOf(uid) < 0) join.push(uid);
                     info.parent = uidOf;
                     record('property', uid, 'SceneObject', 'parent', uidOf);
                 };
@@ -1700,10 +1732,15 @@ const char prelude[] = R"JS(
                         if (name === 'isPlaying' || name === 'isPaused') return function () { return false; };
                         if (name === 'getMaskPercentage') return function () { return 0; };
                         if (name === 'setMaskPercentageEnabled' || name === 'setMaskPercentage') return function () {};
-                        // A picture the host app fills from a picked file. Nothing is picked here;
-                        // the callback is kept and never fires, so the Lens shows its default.
+                        // The app window's picture picker, and the script's callbacks for a chosen picture.
+                        if (name === 'showImagePicker')
+                            return function () { photos.push({ texture: uid, action: 'show' }); };
+                        if (name === 'hideImagePicker')
+                            return function () { photos.push({ texture: uid, action: 'hide' }); };
+                        if (name === 'setImageChangedCallback')
+                            return function (callback) { state[uid + ':imageChanged'] = { fn: callback, run: current }; };
                         if (name === 'setFilePickedCallback')
-                            return function (callback) { state[uid + ':filePicked'] = callback; };
+                            return function (callback) { state[uid + ':filePicked'] = { fn: callback, run: current }; };
                         if (name === 'copyFrame') return function () { return thing(uid); };
                         if (name === 'getAspect') return function () { return width() / height(); };
                         if (name === 'getFrameCount' || name === 'getCurrentFrame' || name === 'getFramesCount' ||
@@ -1805,6 +1842,14 @@ const char prelude[] = R"JS(
                     return true;
                 }
                 if (name === 'renderOrder' && info.kind === 'component') info.renderOrder = +value || 0;
+                if (info.type === 'Component.Text' && name === 'text') value = value === null || value === undefined ? '' : String(value);
+                // A camera's lens, kept as the scene keeps it so that project and unproject follow it.
+                if (info.type === 'Component.Camera' && typeof value === 'number') {
+                    if (name === 'fov') info.fov = value * 180 / Math.PI;
+                    else if (name === 'size' || name === 'near' || name === 'far') info[name] = value;
+                    else if (name === 'type') info.cameraType = value;
+                    else if (name === 'devicePropertyUsage') info.deviceProperty = value;
+                }
                 if (info.type === 'Component.ScreenTransform' && (name === 'scale' || name === 'anchors' || name === 'offsets')) {
                     var st = state[uid + ':st'];
                     if (st) st[name] = value;
@@ -2291,7 +2336,7 @@ const char prelude[] = R"JS(
     // objects named for them; 1 is taken to be the Candide centre, the one name left for the gap.
     G.AttachmentPointType = { HeadCenter: 0, CandideCenter: 1, TriangleBarycentric: 2, LeftEyeballCenter: 4, RightEyeballCenter: 5 };
 
-    var events = [], runs = [], audio = [], hints = [], current = null, now = 0, delta = 1 / 30;
+    var events = [], runs = [], audio = [], hints = [], photos = [], current = null, now = 0, delta = 1 / 30;
     // The clock scripts read (Tween.js times its animations by Date.now) runs with the frames, not
     // with this computer: started at the real time of day, it advances by the frame time. Otherwise how
     // far an animation has got in a picture depends on how fast the frames before it were drawn
@@ -2354,22 +2399,47 @@ const char prelude[] = R"JS(
                     'KissStartedEvent': 'KissJustStartedEvent', 'KissFinishedEvent': 'KissJustFinishedEvent'};
     var hostFired = faceEvents.concat(['OnStartEvent', 'OnEnableEvent', 'TurnOnEvent', 'UpdateEvent', 'LateUpdateEvent', 'DelayedCallbackEvent',
                      'TapEvent', 'TouchStartEvent', 'TouchMoveEvent', 'TouchEndEvent']);
+    // Texts whose colours or switches a script has reached, by component UID, and what was last passed on.
+    var textStyles = {}, textStylesSent = {};
+    function textStyleOf(uid) {
+        var rgba = function (c) { return c && c.x !== undefined ? [c.x, c.y, c.z, c.w] : null; };
+        var out = {};
+        var fill = state[uid + ':textFill'];
+        if (fill) out.fill = rgba(fill.color && fill.color.x !== undefined ? fill.color : fill);
+        ['outlineSettings', 'dropshadowSettings', 'backgroundSettings'].forEach(function (name) {
+            var held = state[uid + ':' + name];
+            if (!held) return;
+            out[name] = { enabled: !!held.enabled, size: +held.size || 0, color: rgba(held.fill && held.fill.color),
+                          offset: held.offset && held.offset.x !== undefined ? [held.offset.x, held.offset.y] : [0, 0] };
+        });
+        return out;
+    }
+    function reportTextStyles() {
+        Object.keys(textStyles).forEach(function (uid) {
+            var now = JSON.stringify(textStyleOf(uid));
+            if (textStylesSent[uid] === now) return;
+            textStylesSent[uid] = now;
+            writes.push({ kind: 'property', target: uid, type: 'Component.Text', name: 'textStyle', value: now, material: '' });
+        });
+    }
     function report() {
+        reportTextStyles();
         runs.forEach(function (run) { run.waiting = []; });
         var fired = hostFired.concat(D.cameraEvent ? [D.cameraEvent] : []);
         events.forEach(function (event) {
             if (fired.indexOf(event.type) < 0 && event.callback && event.run.waiting.indexOf(event.type) < 0)
                 event.run.waiting.push(event.type);
         });
-        var fresh = writes, freshAudio = audio, freshHints = hints;
-        writes = []; audio = []; hints = [];
-        return JSON.stringify({ runs: runs, writes: fresh, audio: freshAudio, hints: freshHints });
+        var fresh = writes, freshAudio = audio, freshHints = hints, freshPhotos = photos;
+        writes = []; audio = []; hints = []; photos = [];
+        return JSON.stringify({ runs: runs, writes: fresh, audio: freshAudio, hints: freshHints, photos: freshPhotos });
     }
 
     G.__lensStart = function (json) {
         D = JSON.parse(json);
+        textStyles = {}; textStylesSent = {};
         writes = []; proxies = {}; passes = {}; state = {}; apis = {}; places = {}; transforms = {}; created = 0; mixers = {}; trackedPlaces = {}; trackedFaces = null;
-        events = []; runs = []; audio = []; hints = []; now = D.time; scriptObjects = {}; deferred = [];
+        events = []; runs = []; audio = []; hints = []; photos = []; now = D.time; scriptObjects = {}; deferred = [];
         clockStart = RealDate.now(); timeStart = now;
         // Libraries (Tween) define globals other scripts use from their top level. Run
         // those components first, as the original loads files before it runs them; scene
@@ -2479,6 +2549,15 @@ const char prelude[] = R"JS(
             triggerInteraction(handlers[phase], argument);
             settleMixers();
         }
+        return report();
+    };
+
+    // The user chose a picture for a texture: its image-changed (or older file-picked) callback runs.
+    G.__lensImagePicked = function (uid) {
+        var held = state[uid + ':imageChanged'] || state[uid + ':filePicked'];
+        if (held && typeof held.fn === 'function' && !(held.run && held.run.error))
+            attempt(held.run || { error: '' }, function () { held.fn(); });
+        settleMixers();
         return report();
     };
 
@@ -2839,6 +2918,24 @@ struct Description {
                     for (const char *name : {"fov", "size", "near", "far"})
                         if (field(component, name).value("value").isDouble())
                             described.insert(name, field(component, name).value("value").toDouble());
+                    if (field(component, "deviceProperty").value("value").isDouble())
+                        described.insert("deviceProperty", field(component, "deviceProperty").value("value").toInt());
+                }
+                if (type == "Component.Text") {
+                    described.insert("text", field(component, "text").value("value").toString());
+                    for (const char *name : {"size", "horizontalAlignment", "verticalAlignment", "horizontalOverflow", "verticalOverflow", "letterSpacing"})
+                        if (field(component, name).value("value").isDouble())
+                            described.insert(name, field(component, name).value("value").toDouble());
+                    described.insert("sizeToFit", field(component, "sizeToFit").value("value").toBool(false));
+                    QJsonObject style{{"fill", field(group(component, "textFill"), "color").value("value")}};
+                    for (const char *name : {"outlineSettings", "dropshadowSettings", "backgroundSettings"}) {
+                        const auto settings = group(component, name);
+                        style.insert(name, QJsonObject{{"enabled", field(settings, "enabled").value("value").toBool(false)},
+                                                       {"size", field(settings, "size").value("value").toDouble(0)},
+                                                       {"offset", field(settings, "offset").value("value")},
+                                                       {"color", field(group(settings, "fill"), "color").value("value")}});
+                    }
+                    described.insert("textStyle", style);
                 }
                 if (type == "Component.LightSource")
                     described.insert("layers", layers(component, "renderLayer"));
@@ -2993,6 +3090,22 @@ LensScriptHost::~LensScriptHost()
 }
 
 // Reads the JSON a prelude entry point left on the stack into `state`.
+QList<LensPhotoRequest> LensScriptHost::takePhotos()
+{
+    QList<LensPhotoRequest> out;
+    out.swap(photos);
+    return out;
+}
+
+bool LensScriptHost::imagePicked(const QString &texture, QString &error)
+{
+    if (!heap->context || texture.isEmpty())
+        return true;
+    duk_get_global_string(heap->context, "__lensImagePicked");
+    duk_push_string(heap->context, texture.toUtf8().constData());
+    return collect(duk_pcall(heap->context, 1) == 0, error);
+}
+
 QList<LensHint> LensScriptHost::takeHints()
 {
     QList<LensHint> out;
@@ -3065,6 +3178,10 @@ bool LensScriptHost::collect(bool ok, QString &error)
     for (const auto &entry : parsed.value("hints").toArray()) {
         const auto hint = entry.toObject();
         hints.append({hint.value("action").toString(), hint.value("id").toString(), hint.value("seconds").toDouble(0)});
+    }
+    for (const auto &entry : parsed.value("photos").toArray()) {
+        const auto photo = entry.toObject();
+        photos.append({photo.value("texture").toString(), photo.value("action").toString()});
     }
     if (qEnvironmentVariableIsSet("SNAPCAM_DEBUG_HINTS")) {
         fprintf(stderr, "host hints now %d; runs:", int(hints.size()));
@@ -3507,8 +3624,16 @@ LensSceneWrites scriptSceneWrites(LensScriptResult &result)
             write.applied = true;
             continue;
         }
+        // Where a script hung an object: under another, or at the top of the scene (empty).
+        if (write.kind == "property" && write.type == "SceneObject" && write.name == "parent" && (write.value.isString() || write.value.isNull())) {
+            writes.parents.insert(write.target, write.value.toString());
+            write.applied = true;
+            continue;
+        }
         if (write.kind == "create") {
             writes.made.append({write.target, write.type, write.value.toObject().value("ref").toString(), write.name});
+            if (write.type == "SceneObject" && !writes.made.last().owner.isEmpty())
+                writes.parents.insert(write.target, writes.made.last().owner);
             write.applied = true;
             continue;
         }
@@ -3543,6 +3668,52 @@ LensSceneWrites scriptSceneWrites(LensScriptResult &result)
             writes.fields[write.target].insert(write.name, QJsonObject{{"value", write.value}});
             write.applied = true;
             continue;
+        }
+        // A text's words, size and layout, under the scene's names, and its colours and switches as
+        // the script host found them changed.
+        if (write.kind == "property" && write.type == "Component.Text") {
+            static const QSet<QString> numbers{"size", "horizontalAlignment", "verticalAlignment", "horizontalOverflow", "verticalOverflow", "letterSpacing"};
+            if (write.name == "text" && write.value.isString()) {
+                writes.fields[write.target].insert("text", QJsonObject{{"value", write.value}});
+                write.applied = true;
+                continue;
+            }
+            if (numbers.contains(write.name) && write.value.isDouble()) {
+                writes.fields[write.target].insert(write.name, QJsonObject{{"value", write.value}});
+                write.applied = true;
+                continue;
+            }
+            if (write.name == "textStyle" && write.value.isString()) {
+                const QJsonObject style = QJsonDocument::fromJson(write.value.toString().toUtf8()).object();
+                const auto fillOf = [](const QJsonValue &color) {
+                    return QJsonArray{QJsonObject{{"name", "mode"}, {"value", 0}}, QJsonObject{{"name", "color"}, {"value", color}}};
+                };
+                if (style.value("fill").isArray())
+                    writes.fields[write.target].insert("textFill", QJsonObject{{"children", fillOf(style.value("fill"))}});
+                for (const char *name : {"outlineSettings", "dropshadowSettings", "backgroundSettings"}) {
+                    const QJsonObject settings = style.value(name).toObject();
+                    if (settings.isEmpty())
+                        continue;
+                    writes.fields[write.target].insert(
+                        name, QJsonObject{{"children", QJsonArray{QJsonObject{{"name", "enabled"}, {"value", settings.value("enabled")}},
+                                                                  QJsonObject{{"name", "fill"}, {"children", fillOf(settings.value("color"))}},
+                                                                  QJsonObject{{"name", "size"}, {"value", settings.value("size")}},
+                                                                  QJsonObject{{"name", "offset"}, {"value", settings.value("offset")}}}}});
+                }
+                write.applied = true;
+                continue;
+            }
+        }
+        // A camera's lens, under the scene's names; its field of view is stored in degrees.
+        if (write.kind == "property" && write.type == "Component.Camera" && write.value.isDouble()) {
+            static const QHash<QString, QString> stored{{"fov", "fov"}, {"size", "size"}, {"near", "near"}, {"far", "far"},
+                                                        {"type", "cameratype"}, {"devicePropertyUsage", "deviceProperty"}};
+            if (stored.contains(write.name)) {
+                const double given = write.value.toDouble();
+                writes.fields[write.target].insert(stored.value(write.name), QJsonObject{{"value", write.name == "fov" ? qRadiansToDegrees(given) : given}});
+                write.applied = true;
+                continue;
+            }
         }
         // A head's face and attachment point, which the scene stores under the scripting names.
         if (write.kind == "property" && write.type == "Component.Head" && (write.name == "faceIndex" || write.name == "attachmentPointType") &&

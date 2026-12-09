@@ -226,6 +226,14 @@ struct LensLights {
 // `frame` is needed to keep a texture's shape for stretch modes 0 and 1.
 GpuMesh imageMesh(const LensImageEffect &effect, QSize frame = {});
 
+// The picture the user chose for a Lens's ImagePickerTextureProvider, by the
+// texture asset's UID (empty for the fallback a command line gives). A resolve
+// reads it and the renderer re-resolves when the version changes.
+void setImagePickerImage(const QString &texture, const QImage &image);
+void clearImagePickerImages();
+int imagePickerVersion();
+QImage imagePickerImage(const QString &texture);
+
 // A Lens's drawing order with the post effects and face effects each camera draws.
 // One enabled Component.Head: the scene object that the tracked head places.
 struct LensHeadBinding {
@@ -381,16 +389,19 @@ struct LensSceneWrites {
     // Fields scripts set on an object or a component, as the scene stores them: by UID, then
     // by field name, the field's node without its name ({"value": ...} or {"children": [...]}).
     QHash<QString, QJsonObject> fields;
+    // Objects scripts hung elsewhere, by UID: the UID of the new parent, empty for the top of the scene.
+    QHash<QString, QString> parents;
     bool isEmpty() const
     {
         return componentMaterials.isEmpty() && materialTextures.isEmpty() && componentStretch.isEmpty() && materialClones.isEmpty() &&
-               hairGravity.isEmpty() && made.isEmpty() && proceduralPixels.isEmpty() && fields.isEmpty() && grafts.isEmpty() && scriptMeshes.isEmpty();
+               hairGravity.isEmpty() && made.isEmpty() && proceduralPixels.isEmpty() && fields.isEmpty() && grafts.isEmpty() && scriptMeshes.isEmpty() && parents.isEmpty();
     }
     bool operator==(const LensSceneWrites &other) const
     {
         return componentMaterials == other.componentMaterials && materialTextures == other.materialTextures &&
                componentStretch == other.componentStretch && materialClones == other.materialClones && hairGravity == other.hairGravity &&
-               made == other.made && proceduralPixels == other.proceduralPixels && fields == other.fields && grafts == other.grafts && scriptMeshes == other.scriptMeshes;
+               made == other.made && proceduralPixels == other.proceduralPixels && fields == other.fields && grafts == other.grafts && scriptMeshes == other.scriptMeshes &&
+               parents == other.parents;
     }
     bool operator!=(const LensSceneWrites &other) const { return !(*this == other); }
 };

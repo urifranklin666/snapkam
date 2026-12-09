@@ -4,6 +4,7 @@
 #include "facetracker.h"
 #include "lenssound.h"
 #include "lenshint.h"
+#include "lensphoto.h"
 
 #include <functional>
 #include <memory>
@@ -24,6 +25,12 @@ struct LensEngine {
     virtual QList<LensSound> takeSounds() { return {}; }
     // Hint captions the Lens's scripts asked for since the last call.
     virtual QList<LensHint> takeHints() { return {}; }
+    // Picture-picker requests, and telling the script a picture was chosen.
+    virtual QList<LensPhotoRequest> takePhotos() { return {}; }
+    virtual void imagePicked(const QString &texture) { Q_UNUSED(texture); }
+    // Whether the Lens takes a picture from the user (ImagePicker), and the picture chosen.
+    virtual bool needsPhoto() const { return false; }
+    virtual void setPickedImage(const QString &texture, const QImage &image) { Q_UNUSED(texture); Q_UNUSED(image); }
     virtual QString status() const = 0;
 };
 using LensEngineFactory = std::function<std::unique_ptr<LensEngine>(
@@ -67,6 +74,21 @@ public:
     QList<LensHint> takeHints()
     {
         return engine ? engine->takeHints() : QList<LensHint>();
+    }
+    QList<LensPhotoRequest> takePhotos()
+    {
+        return engine ? engine->takePhotos() : QList<LensPhotoRequest>();
+    }
+    void imagePicked(const QString &texture)
+    {
+        if (engine)
+            engine->imagePicked(texture);
+    }
+    bool needsPhoto() const { return engine && engine->needsPhoto(); }
+    void setPickedImage(const QString &texture, const QImage &image)
+    {
+        if (engine)
+            engine->setPickedImage(texture, image);
     }
     // When set, loadArchive hands the Lens to this engine and the CPU effects are not used.
     static inline LensEngineFactory engineFactory;

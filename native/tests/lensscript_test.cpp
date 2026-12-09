@@ -71,7 +71,7 @@ static QJsonArray scene(const QJsonArray &scriptObjects)
         scriptAsset("s:old", "Files/old.js"), scriptAsset("s:oldmixer", "Files/oldmixer.js"),
         scriptAsset("s:older", "Files/older.js"), scriptAsset("s:prefab", "Files/prefab.js"),
         scriptAsset("s:meshctl", "Files/meshctl.js"), scriptAsset("s:meshbuild", "Files/meshbuilder.js"), scriptAsset("s:proctex", "Files/proctex.js"), scriptAsset("s:ml", "Files/ml.js"), scriptAsset("s:child", "Files/childscript.js"), scriptAsset("s:textfill", "Files/textfill.js"), scriptAsset("s:filepick", "Files/filepick.js"), scriptAsset("s:expr", "Files/expr.js"), scriptAsset("s:copy", "Files/copydriver.js"),
-        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:inset", "Files/inset.js"), scriptAsset("s:audio", "Files/audio.js"), scriptAsset("s:hint", "Files/hint.js"), scriptAsset("s:tween", "Tween/Fake"),
+        scriptAsset("s:prefixed", "Files/prefixed.js"), scriptAsset("s:handled", "Files/handled.js"), scriptAsset("s:inset", "Files/inset.js"), scriptAsset("s:audio", "Files/audio.js"), scriptAsset("s:hint", "Files/hint.js"), scriptAsset("s:photo", "Files/photo.js"), scriptAsset("s:tween", "Tween/Fake"),
         scriptAsset("s:usetween", "Files/usesTween.js"),
     };
     QJsonArray objects{object("o:cam", "Camera",
@@ -228,7 +228,9 @@ static QByteArray sources(const QString &path)
                "script.picture.mainPass.layers = new vec2(light.renderLayer.isEmpty() ? 0 : 1, camera.renderTarget ? 1 : 0);\n"
                "script.getSceneObject().trigger.isActive();\n"
                "script.child.destroy();\n"
-               "script.getSceneObject().setParent(camera.getSceneObject());\n";
+               "script.getSceneObject().setParent(camera.getSceneObject());\n"
+               "script.picture.mainPass.lens = new vec2(camera.fov, camera.getSceneObject().getChildrenCount());\n"
+               "camera.fov = Math.PI / 2; camera.near = 0.5; camera.far = 200; camera.type = Camera.Type.Orthographic; camera.size = 4;\n";
     if (path == "Files/faces.js")
         return "var first = script.createEvent('MouthOpenedEvent');\n"
                "first.bind(function () { script.picture.mainPass.firstMouth = new vec2(1, 0); });\n"
@@ -288,6 +290,9 @@ static QByteArray sources(const QString &path)
                "st.anchors.setCenter(new vec2(0.5, 0.25));\n";
     if (path == "Files/bad.js")
         return "print('before');\nscript.picture.getTransform().getWorldInverse();\nprint('after');\n";
+    if (path == "Files/photo.js")
+        return "script.texture.control.showImagePicker();\n"
+               "script.texture.control.setImageChangedCallback(function () { print('picture changed'); });\n";
     if (path == "Files/hint.js")
         return "script.hints.showHint('lens_hint_open_your_mouth', 2.5);\nscript.hints.hideHint('lens_hint_open_your_mouth');\n"
                "script.getSceneObject().createComponent('Component.HintsComponent').showHint('lens_hint_tap', 1.5);\n"
@@ -412,7 +417,10 @@ static QByteArray sources(const QString &path)
                "colour.w = 0.5;\n"
                "fill.color = colour;\n"
                "script.picture.mainPass.seen = new vec2(global.localizationSystem.getLanguage() === 'en' ? 1 : 0,\n"
-               "                                              fill.color === fill && fill.w === 0.5 ? 1 : 0);\n";
+               "                                              fill.color === fill && fill.w === 0.5 ? 1 : 0);\n"
+               "script.picture.mainPass.words = new vec2(script.text.text === 'Before' ? 1 : 0, script.text.size);\n"
+               "script.text.text = 'After'; script.text.size = 30;\n"
+               "script.text.outlineSettings.enabled = true; script.text.outlineSettings.fill.color = new vec4(1, 0, 0, 1);\n";
     if (path == "Files/filepick.js")
         return "script.picture.mainPass.baseTex.control.setFilePickedCallback(function () {});\n"
                "script.picture.mainPass.seen = new vec2(1, 0);\n";
@@ -662,6 +670,21 @@ static void hintActions()
     check(hints[1].action == "hide" && hints[1].id == "lens_hint_open_your_mouth", "the hide names its hint");
     check(hints[2].action == "show" && hints[2].id == "lens_hint_tap", "a HintsComponent a script makes shows too");
     check(hints[3].action == "show" && hints[3].id == "lens_hint_blink", "a camera event's hint is recorded");
+}
+
+// A texture's picture picker: the request reaches the app, and the choice runs its callback.
+static void photoActions()
+{
+    const QJsonArray inputs{input("texture", "Asset.Texture", "t:1")};
+    const auto records = scene({object("o:p", "Photo", {scriptComponent("c:photo", "s:photo", {}, inputs)})});
+    LensScriptHost host;
+    QString error;
+    check(host.start(records, sources, 0, error), "a script with an image picker starts");
+    const auto photos = host.takePhotos();
+    check(photos.size() == 1 && photos[0].texture == "t:1" && photos[0].action == "show",
+          "the picker request names the texture");
+    check(host.imagePicked("t:1", error), "a chosen picture is delivered");
+    check(host.result().runs[0].prints.contains("picture changed"), "the changed callback runs");
 }
 
 // Frames: update events, a delayed callback, and a script that fails part way.
@@ -1167,7 +1190,7 @@ static void localizedText()
     const QJsonObject user = object("o:text", "TextUser",
         {scriptComponent("c:text", "s:textfill", {},
                          {input("text", "Component.Text", "c:textcomp"), input("picture", "Component.Image", "c:image")}),
-         item({val("uid", "c:textcomp"), val("type", "Component.Text"), val("isenabled", true)})});
+         item({val("uid", "c:textcomp"), val("type", "Component.Text"), val("isenabled", true), val("text", "Before"), val("size", 20)})});
     LensScriptHost host;
     QString error;
     check(host.start(scene({user}), sources, 0, error) && host.result().runs.size() == 1 &&
@@ -1175,6 +1198,26 @@ static void localizedText()
           "a text's fill takes a colour and the language answers");
     const auto *seen = find(host.result(), "seen");
     check(seen && seen->value == QJsonArray{1, 1}, "the fill keeps its colour and the language is en");
+    const auto *words = find(host.result(), "words");
+    check(words && words->value == QJsonArray{1, 20}, "a text's words and size read as the scene stores them");
+    const QJsonObject text = scriptSceneWrites(host.result()).fields.value("c:textcomp");
+    const auto colorOf = [](const QJsonObject &fill) {
+        for (const auto &entry : fill.value("children").toArray())
+            if (entry.toObject().value("name") == "color")
+                return entry.toObject().value("value").toArray();
+        return QJsonArray();
+    };
+    QJsonObject outlineFill;
+    bool outlineOn = false;
+    for (const auto &entry : text.value("outlineSettings").toObject().value("children").toArray()) {
+        if (entry.toObject().value("name") == "fill")
+            outlineFill = entry.toObject();
+        if (entry.toObject().value("name") == "enabled")
+            outlineOn = entry.toObject().value("value").toBool();
+    }
+    check(text.value("text").toObject().value("value") == "After" && text.value("size").toObject().value("value") == 30 &&
+              colorOf(text.value("textFill").toObject()) == QJsonArray{1, 1, 1, 0.5} && outlineOn && colorOf(outlineFill) == QJsonArray{1, 0, 0, 1},
+          "words, size, fill and outline a script sets reach the scene's text fields");
 }
 
 // A copied subtree's own script components run, so their api is there at once.
@@ -1256,7 +1299,15 @@ static void olderApis()
             reparented = true;
     }
     check(destroyed && reparented, "destroy and setParent are recorded");
-    Q_UNUSED(edits);
+    check(edits.parents.value("o:older") == "o:cam", "the scene hangs the object where setParent put it");
+    const auto *lens = find(host.result(), "lens");
+    check(lens && near(lens->value.toArray().at(0), M_PI / 3) && near(lens->value.toArray().at(1), 2),
+          "a camera's field of view reads in radians, and a new child is among its object's children");
+    const QJsonObject camera = edits.fields.value("c:cam");
+    check(near(camera.value("fov").toObject().value("value"), 90) && near(camera.value("near").toObject().value("value"), 0.5) &&
+              near(camera.value("far").toObject().value("value"), 200) && near(camera.value("cameratype").toObject().value("value"), 1) &&
+              near(camera.value("size").toObject().value("value"), 4),
+          "a camera's lens set by a script is stored under the scene's names, the field of view in degrees");
 }
 
 // Face events reach the callbacks bound for that face.
@@ -1527,6 +1578,7 @@ int main()
     arrayWrites();
     audioActions();
     hintActions();
+    photoActions();
     frames();
     sceneWrites();
     transformWrites();

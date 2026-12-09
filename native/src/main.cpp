@@ -117,6 +117,9 @@ class CameraController : public QObject
     // The client's hint caption ("OPEN YOUR MOUTH"), from the Lens's HintsComponent.
     Q_PROPERTY(QString lensHint READ lensHint NOTIFY hintChanged)
     Q_PROPERTY(bool lensHintVisible READ lensHintVisible NOTIFY hintChanged)
+    // A Lens whose materials take a picture from the user (ImagePicker).
+    Q_PROPERTY(bool lensNeedsPhoto READ lensNeedsPhoto NOTIFY photoChanged)
+    Q_PROPERTY(bool lensPhotoPicked READ lensPhotoPicked NOTIFY photoChanged)
     Q_PROPERTY(bool gpuEngine READ gpuEngine CONSTANT)
     // V4L2 loopback devices found on this machine ("/dev/videoN"), their names
     // for display, and the one the virtual camera writes to.
@@ -155,6 +158,7 @@ public:
                 publishFrame(rendered.result());
             playSounds();
             showHints();
+            showPhotos();
             if (!pendingFrame.isNull())
                 startRender();
         });
@@ -165,6 +169,12 @@ public:
                 ++sourceGeneration;
                 clearSounds();
                 renderer = std::move(result.renderer);
+                if (renderer)
+                    renderer->setPickedImage(QString(), QImage());
+                photoNeeded = renderer && renderer->needsPhoto();
+                photoPicked = false;
+                photoTexture.clear();
+                emit photoChanged();
                 activeLens = pendingName.isEmpty() ? std::move(result.name) : pendingName;
                 activePath = pendingPath;
                 if (!result.path.isEmpty()) {
@@ -190,6 +200,7 @@ public:
             emit importChanged();
         });
         discoverEngine = new LensDiscover(this);
+        photoNeeded = renderer && renderer->needsPhoto();
         readCatalog();
         // A Lens given on the command line is shown by its catalog name and marked in the browser.
         if (!archive.isEmpty()) {
@@ -572,6 +583,22 @@ public:
         soundOutputs.clear();
     }
 
+    // A picture picker's request: the window opens its file dialog for this texture.
+    void showPhotos()
+    {
+        if (!renderer)
+            return;
+        const QList<LensPhotoRequest> requests = renderer->takePhotos();
+        for (const LensPhotoRequest &request : requests) {
+            if (request.action == "show") {
+                photoTexture = request.texture;
+                photoNeeded = true;
+                emit photoRequested();
+            } else if (request.action == "hide" && request.texture == photoTexture) {
+                photoTexture.clear();
+            }
+        }
+    }
     // The client's hint captions: the Lens's HintsComponent asks for an id; the
     // window shows the text until hideHint or the duration runs out.
     void showHints()
@@ -637,6 +664,29 @@ public:
     }
     QString lensHint() const { return hintShown ? shownHint : QString(); }
     bool lensHintVisible() const { return hintShown; }
+    bool lensNeedsPhoto() const { return photoNeeded; }
+    bool lensPhotoPicked() const { return photoPicked; }
+    // A picture the user chose for a Lens that takes one (ImagePickerTextureProvider).
+    Q_INVOKABLE void chooseLensPhoto(const QUrl &url)
+    {
+        if (!renderer)
+            return;
+        const QImage image(url.toLocalFile());
+        if (image.isNull()) {
+            importStatus = tr("Could not read that picture.");
+            emit importChanged();
+            return;
+        }
+        if (photoTexture.isEmpty())
+            renderer->setPickedImage(QString(), image);
+        else {
+            renderer->setPickedImage(photoTexture, image);
+            renderer->imagePicked(photoTexture);
+        }
+        photoPicked = true;
+        photoNeeded = true;
+        emit photoChanged();
+    }
 
     // Puts the Lens of the last session back on, when none was asked for.
     Q_INVOKABLE void restoreLastLens()
@@ -655,6 +705,12 @@ public:
             return;
         stopSounds();
         ++sourceGeneration;
+        if (renderer)
+            renderer->setPickedImage(QString(), QImage());
+        photoNeeded = false;
+        photoPicked = false;
+        photoTexture.clear();
+        emit photoChanged();
         renderer = std::make_shared<LensRenderer>(renderer->frameSize());
         activeLens.clear();
         activePath.clear();
@@ -1050,6 +1106,8 @@ signals:
     void retouchIntensityChanged();
     void lensChanged();
     void hintChanged();
+    void photoChanged();
+    void photoRequested();
     void importChanged();
     void lensesChanged();
     void marksChanged();
@@ -1210,6 +1268,8 @@ private:
     QHash<QString, QAudioOutput *> soundOutputs;
     QString currentHint, shownHint;
     bool hintShown = false;
+    bool photoNeeded = false, photoPicked = false;
+    QString photoTexture;
     QTimer hintTimer;
     QString activeLens, importStatus;
     QString activePath, pendingPath, pendingName;
@@ -1410,6 +1470,10 @@ public:
     void touch(QPointF position, int phase) override { lens.touch(position, phase); }
     QList<LensSound> takeSounds() override { return lens.takeSounds(); }
     QList<LensHint> takeHints() override { return lens.takeHints(); }
+    bool needsPhoto() const override { return lens.needsPhoto(); }
+    void setPickedImage(const QString &texture, const QImage &image) override { lens.setPickedImage(texture, image); }
+    QList<LensPhotoRequest> takePhotos() override { return lens.takePhotos(); }
+    void imagePicked(const QString &texture) override { lens.imagePicked(texture); }
     QString status() const override { return note; }
 
 private:
@@ -1543,6 +1607,7 @@ int main(int argc, char **argv)
     parser.addOption({"gpu-engine", "Draw Lenses with the GPU engine (the archive's own shaders and scripts). The "
                                     "default for the live app; give it to use the engine with --render-frame."});
     parser.addOption({"tap-frame", "With --gpu-post-effects and --frames, tap the middle of the picture before this frame.", "index"});
+    parser.addOption({"picked-image", "With --gpu-post-effects, the picture a Lens's image picker gets.", "image"});
     parser.addOption({"cpu-engine", "Use the older CPU renderer in the live app instead of the GPU engine."});
     parser.addOption({"gpu-post-effects", "Experimental: with --render-frame, draw the archive's enabled post effects "
                       "with its own shaders. Needs --lens-archive and --core-resources."});
@@ -1714,6 +1779,11 @@ int main(int argc, char **argv)
                     points[i] = QPointF(list.at(i).toArray().at(0).toDouble(), list.at(i).toArray().at(1).toDouble());
                 options.faces.append(points);
             }
+        }
+        if (parser.isSet("picked-image")) {
+            const QImage picked(parser.value("picked-image"));
+            if (!picked.isNull())
+                setImagePickerImage(QString(), picked);
         }
         GpuLensRenderer lens;
         if (!lens.load(archive.readAll(), options, time, error)) {

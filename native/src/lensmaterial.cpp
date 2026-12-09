@@ -1,5 +1,6 @@
 #include <functional>
 #include "lensmaterial.h"
+#include "lenstext.h"
 #include "prefabrecords.h"
 #include "lenshair.h"
 #include "lensmesh.h"
@@ -12,6 +13,7 @@
 
 #include <QBuffer>
 #include <QDir>
+#include <QMutex>
 #include <QImageReader>
 #include <QProcess>
 #include <QTemporaryFile>
@@ -21,6 +23,41 @@
 #include <cmath>
 
 using namespace scene;
+
+namespace {
+QMutex pickerMutex;
+QHash<QString, QImage> pickerImages;
+int pickerVersion = 0;
+} // namespace
+
+void setImagePickerImage(const QString &texture, const QImage &image)
+{
+    const QMutexLocker lock(&pickerMutex);
+    if (image.isNull())
+        pickerImages.remove(texture);
+    else
+        pickerImages.insert(texture, image);
+    ++pickerVersion;
+}
+
+void clearImagePickerImages()
+{
+    const QMutexLocker lock(&pickerMutex);
+    pickerImages.clear();
+    ++pickerVersion;
+}
+
+int imagePickerVersion()
+{
+    const QMutexLocker lock(&pickerMutex);
+    return pickerVersion;
+}
+
+QImage imagePickerImage(const QString &texture)
+{
+    const QMutexLocker lock(&pickerMutex);
+    return pickerImages.value(texture).isNull() ? pickerImages.value(QString()) : pickerImages.value(texture);
+}
 
 namespace {
 
@@ -410,6 +447,18 @@ bool resolveTexture(const QByteArray &zip, const Assets &assets, const QJsonArra
     // (see LensDrawList::faceTextures).
     if (type == "Provider.FaceTextureProvider") {
         texture.segmentation = QStringLiteral("face texture ") + uid;
+        return true;
+    }
+    if (type == "Provider.ImagePickerTextureProvider") {
+        const QImage picked = imagePickerImage(uid);
+        if (qEnvironmentVariableIsSet("SNAPCAM_DEBUG_IMAGE_PICKER"))
+            fprintf(stderr, "image picker %s: %s\n", qPrintable(texture.name), picked.isNull() ? "none chosen" : "using the chosen picture");
+        if (picked.isNull()) {
+            error = QStringLiteral("Texture %1 uses the image picker; no picture is chosen.").arg(texture.name);
+            return false;
+        }
+        texture.source = GpuTexture::Source::Image;
+        texture.image = picked.convertToFormat(QImage::Format_RGBA8888);
         return true;
     }
     if (type == "Provider.VideoTextureProvider") {
@@ -1687,6 +1736,20 @@ void collectFaces(const QByteArray &zip, const Assets &assets, const QJsonArray 
 // ScreenTransforms, or null when an ancestor broke the chain.
 // `unit` is how much of the screen one unit of a ScreenTransform offset is, in
 // clip units across and up; null when the camera above does not say.
+// The pass a text's picture is drawn with: the picture as it is, in the engine's own shader form.
+QByteArray lensTextShader()
+{
+    return QByteArrayLiteral("#define SC_USE_USER_DEFINED_VS_MAIN\n"
+                             "#include <std.glsl>\n#include <std_vs.glsl>\n#include <std_fs.glsl>\n"
+                             "uniform sampler2D baseTex;\n"
+                             "#ifdef VERTEX_SHADER\n"
+                             "void main(){\n\tsc_Vertex_t v=sc_LoadVertexAttributes();\n\tsc_ProcessVertex(v);\n}\n"
+                             "#endif\n"
+                             "#ifdef FRAGMENT_SHADER\n"
+                             "void main(){\n\tgl_FragColor=texture2D(baseTex,varTex0);\n}\n"
+                             "#endif\n");
+}
+
 void collectImages(const QByteArray &zip, const Assets &assets, const QJsonArray &objects, const QRectF &parent,
                    bool inScreen, bool atRoot, QList<LensImageEffect> &effects, QSizeF unit = {})
 {
@@ -1862,6 +1925,71 @@ void collectImages(const QByteArray &zip, const Assets &assets, const QJsonArray
                 }
                 effects.append(effect);
             }
+        }
+        // A text under a ScreenTransform: laid out into a picture of its own (lenstext.cpp) and
+        // drawn like an Image, over the part of the screen its letters cover.
+        for (const auto &componentEntry : group(object, "components")) {
+            const auto component = componentEntry.toObject().value("children").toArray();
+            if (value(component, "type") != "Component.Text" || transform.isEmpty() || !screen ||
+                !field(component, "isenabled").value("value").toBool(true))
+                continue;
+            const auto colorOf = [](const QJsonArray &fill) {
+                const auto c = field(fill, "color").value("value").toArray();
+                return c.size() == 4 ? QColor::fromRgbF(float(std::clamp(c.at(0).toDouble(), 0.0, 1.0)), float(std::clamp(c.at(1).toDouble(), 0.0, 1.0)),
+                                                        float(std::clamp(c.at(2).toDouble(), 0.0, 1.0)), float(std::clamp(c.at(3).toDouble(), 0.0, 1.0)))
+                                     : QColor(Qt::white);
+            };
+            LensTextStyle style;
+            style.text = field(component, "text").value("value").toString();
+            style.size = field(component, "size").value("value").toDouble(48);
+            style.fill = colorOf(group(component, "textFill"));
+            style.horizontalAlignment = field(component, "horizontalAlignment").value("value").toInt(1);
+            style.verticalAlignment = field(component, "verticalAlignment").value("value").toInt(1);
+            style.horizontalOverflow = field(component, "horizontalOverflow").value("value").toInt(0);
+            style.verticalOverflow = field(component, "verticalOverflow").value("value").toInt(0);
+            style.letterSpacing = field(component, "letterSpacing").value("value").toDouble(0);
+            const auto outline = group(component, "outlineSettings"), shadow = group(component, "dropshadowSettings"),
+                       background = group(component, "backgroundSettings");
+            style.outline = field(outline, "enabled").value("value").toBool(false);
+            style.outlineSize = field(outline, "size").value("value").toDouble(0);
+            style.outlineColor = colorOf(group(outline, "fill"));
+            style.shadow = field(shadow, "enabled").value("value").toBool(false);
+            const auto offset = field(shadow, "offset").value("value").toArray();
+            style.shadowOffset = QPointF(offset.at(0).toDouble(0), offset.at(1).toDouble(0));
+            style.shadowColor = colorOf(group(shadow, "fill"));
+            style.background = field(background, "enabled").value("value").toBool(false);
+            style.backgroundColor = colorOf(group(background, "fill"));
+            const auto fontAsset = assets.byUid.value(value(group(component, "font"), "uid"));
+            const QString fontPath = value(group(group(fontAsset, "provider"), "fileinfo"), "path");
+            if (!fontPath.isEmpty())
+                style.font = archiveMember(zip, fontPath.toUtf8(), 32 * 1024 * 1024);
+            LensImageEffect effect;
+            effect.component = value(component, "uid");
+            effect.object = value(object, "name");
+            effect.material = QStringLiteral("Text");
+            effect.renderOrder = field(component, "renderorder").value("value").toInt(0);
+            effect.rotation = ownRotation;
+            effect.problem = problem;
+            const QRectF scaled(rect.center().x() - rect.width() * ownScale.width() / 2, rect.center().y() - rect.height() * ownScale.height() / 2,
+                                rect.width() * ownScale.width(), rect.height() * ownScale.height());
+            // Laid out for the engine's 16:9 picture; the rectangle is in clip units, so it holds at any size.
+            const LensTextPicture picture = drawLensText(style, scaled, QSize(1280, 720));
+            if (picture.image.isNull())
+                continue; // nothing to show: an empty text, or one wholly clear
+            effect.rect = picture.rect;
+            if (effect.problem.isEmpty()) {
+                GpuPass pass;
+                pass.label = QStringLiteral("Text (%1)").arg(effect.object);
+                pass.shader = lensTextShader();
+                pass.blendMode = 4; // the picture's colours are already multiplied by its alpha
+                GpuTexture texture;
+                texture.name = QStringLiteral("baseTex");
+                texture.image = picture.image;
+                texture.filter = 1;
+                pass.textures.append(texture);
+                effect.passes.append(pass);
+            }
+            effects.append(effect);
         }
         // A sprite with a SpriteAligner is placed on screen by the aligner alone:
         // bindingPoint is its center and relativeSize its half-size, both in
@@ -2404,6 +2532,87 @@ QJsonArray withSceneEdits(const QJsonArray &objects, const LensSceneWrites &writ
     return result;
 }
 
+// Objects scripts hung under another parent are taken out of the tree and put back where the
+// script said, keeping their local transforms. One whose new parent is not in the scene
+// (or lies below itself) goes to the top, so it is still drawn.
+QJsonArray withParents(const QJsonArray &objects, const QHash<QString, QString> &parents)
+{
+    QHash<QString, QJsonObject> moved; // by UID
+    QHash<QString, QStringList> under; // new parent's UID -> the moved objects, in scene order
+    const std::function<QJsonArray(const QJsonArray &, const QString &)> take = [&](const QJsonArray &list, const QString &parent) {
+        QJsonArray kept;
+        for (const auto &entry : list) {
+            QJsonObject object = entry.toObject();
+            QJsonArray fields = object.value("children").toArray();
+            const QString uid = value(fields, "uid");
+            for (qsizetype i = 0; i < fields.size(); ++i) {
+                auto node = fields.at(i).toObject();
+                if (node.value("name") == "children") {
+                    node.insert("children", take(node.value("children").toArray(), uid));
+                    fields.replace(i, node);
+                }
+            }
+            object.insert("children", fields);
+            if (parents.contains(uid) && parents.value(uid) != parent) {
+                moved.insert(uid, object);
+                under[parents.value(uid)].append(uid);
+            } else {
+                kept.append(object);
+            }
+        }
+        return kept;
+    };
+    QSet<QString> placed;
+    const std::function<QJsonObject(QJsonObject)> give = [&](QJsonObject object) {
+        QJsonArray fields = object.value("children").toArray();
+        const QString uid = value(fields, "uid");
+        qsizetype childrenAt = -1;
+        for (qsizetype i = 0; i < fields.size(); ++i)
+            if (fields.at(i).toObject().value("name") == "children")
+                childrenAt = i;
+        QJsonArray children = childrenAt >= 0 ? fields.at(childrenAt).toObject().value("children").toArray() : QJsonArray();
+        for (qsizetype i = 0; i < children.size(); ++i)
+            children.replace(i, give(children.at(i).toObject()));
+        for (const QString &child : under.value(uid)) {
+            if (placed.contains(child))
+                continue;
+            placed.insert(child);
+            children.append(give(moved.value(child)));
+        }
+        if (childrenAt >= 0) {
+            auto node = fields.at(childrenAt).toObject();
+            node.insert("children", children);
+            fields.replace(childrenAt, node);
+        } else if (!children.isEmpty()) {
+            fields.append(QJsonObject{{"name", "children"}, {"children", children}});
+        }
+        object.insert("children", fields);
+        return object;
+    };
+    QJsonArray result;
+    for (const auto &entry : take(objects, QString()))
+        result.append(give(entry.toObject()));
+    for (const QString &uid : under.value(QString())) {
+        if (!placed.contains(uid)) {
+            placed.insert(uid);
+            result.append(give(moved.value(uid)));
+        }
+    }
+    // Whatever found no parent, in a steady order.
+    QStringList rest;
+    for (auto it = moved.constBegin(); it != moved.constEnd(); ++it)
+        if (!placed.contains(it.key()))
+            rest.append(it.key());
+    rest.sort();
+    for (const QString &uid : rest) {
+        if (!placed.contains(uid)) {
+            placed.insert(uid);
+            result.append(give(moved.value(uid)));
+        }
+    }
+    return result;
+}
+
 bool readScene(const QByteArray &zip, QJsonArray &records, QList<LensPostEffect> &effects, QString &error,
                QList<LensFaceEffect> *faces = nullptr, double time = 0, QList<LensImageEffect> *images = nullptr,
                const QHash<QString, bool> &enabled = {}, const QHash<QString, QString> &cameraMasks = {},
@@ -2456,11 +2665,14 @@ bool readScene(const QByteArray &zip, QJsonArray &records, QList<LensPostEffect>
             }
         }
     }
-    if (!writes.made.isEmpty() || !writes.fields.isEmpty()) {
+    if (!writes.made.isEmpty() || !writes.fields.isEmpty() || !writes.parents.isEmpty()) {
         for (qsizetype i = 0; i < records.size(); ++i) {
             auto node = records.at(i).toObject();
             if (node.value("name") == "sceneobjects") {
-                node.insert("children", withSceneEdits(node.value("children").toArray(), writes, true, grafted));
+                QJsonArray objects = withSceneEdits(node.value("children").toArray(), writes, true, grafted);
+                if (!writes.parents.isEmpty())
+                    objects = withParents(objects, writes.parents);
+                node.insert("children", objects);
                 records.replace(i, node);
             }
             // Textures scripts made (a render target of their own, for one) join the scene's assets.

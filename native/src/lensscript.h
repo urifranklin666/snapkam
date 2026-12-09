@@ -11,6 +11,7 @@
 #include <QString>
 #include <QStringList>
 #include "lenshint.h"
+#include "lensphoto.h"
 
 #include <functional>
 
@@ -126,6 +127,10 @@ public:
     QList<LensAudioAction> takeAudio();
     // The hints asked for since the last call, in order.
     QList<LensHint> takeHints();
+    // The picture-picker requests since the last call.
+    QList<LensPhotoRequest> takePhotos();
+    // The user chose a picture for this texture: run the script's changed callback.
+    bool imagePicked(const QString &texture, QString &error);
 
 private:
     struct Heap;
@@ -134,6 +139,7 @@ private:
     LensScriptResult state;
     QList<LensAudioAction> sounds;
     QList<LensHint> hints;
+    QList<LensPhotoRequest> photos;
 };
 
 // start() alone, for callers that only need the startup writes.

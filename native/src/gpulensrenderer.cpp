@@ -132,6 +132,8 @@ bool GpuLensRenderer::guarded(const std::function<bool(QString &)> &call, QStrin
 bool GpuLensRenderer::load(const QByteArray &archiveBytes, const GpuLensOptions &settings, double time, QString &error)
 {
     archive = archiveBytes;
+    // Materials that take the user's picture are named once in the scene.
+    imagePicker = archiveMember(archive, "scene.scn", 16 * 1024 * 1024).contains("ImagePickerTextureProvider");
     options = settings;
     resolved = false;
     resolveCache = {};
@@ -549,6 +551,22 @@ bool GpuLensRenderer::prepare(double time, QString &error)
             error.clear();
     }
     drainAudio();
+    {
+        QList<QString> picked;
+        {
+            const std::lock_guard<std::mutex> lock(soundMutex);
+            picked.swap(pickedPhotos);
+        }
+        for (const QString &texture : std::as_const(picked)) {
+            const auto tell = [scripts = host, texture](QString &problem) { return scripts->imagePicked(texture, problem); };
+            if (guarded(tell, error))
+                scriptState = host->result();
+            else if (host)
+                return false;
+            else
+                error.clear();
+        }
+    }
     scriptMs = clock.nsecsElapsed() / 1e6;
     clock.restart();
     const auto enabled = scriptEnabledStates(scriptState);
@@ -561,9 +579,13 @@ bool GpuLensRenderer::prepare(double time, QString &error)
     // SNAPCAM_NO_RESOLVE_CACHE=1 resolves afresh, for comparing.
     static const bool keepLists = !qEnvironmentVariableIntValue("SNAPCAM_NO_RESOLVE_CACHE");
     const QList<int> animation = resolved && base.animated ? lensAnimationState(resolveCache, time) : QList<int>();
-    if (!resolved || base.animated || enabled != resolvedEnabled || masks != resolvedMasks || sceneWrites != resolvedWrites) {
+    const int picked = imagePickerVersion();
+    const bool pickedChanged = picked != resolvedPicked;
+    if (pickedChanged)
+        resolvedLists.clear();
+    if (!resolved || pickedChanged || base.animated || enabled != resolvedEnabled || masks != resolvedMasks || sceneWrites != resolvedWrites) {
         qsizetype found = -1;
-        for (qsizetype i = 0; keepLists && resolved && i < resolvedLists.size(); ++i)
+        for (qsizetype i = 0; keepLists && resolved && !pickedChanged && i < resolvedLists.size(); ++i)
             if (resolvedLists[i].animation == animation && resolvedLists[i].enabled == enabled && resolvedLists[i].masks == masks &&
                 resolvedLists[i].writes == sceneWrites) {
                 found = i;
@@ -581,6 +603,7 @@ bool GpuLensRenderer::prepare(double time, QString &error)
                 resolvedLists.removeLast();
         }
         resolved = true;
+        resolvedPicked = picked;
         resolvedEnabled = enabled;
         resolvedMasks = masks;
         resolvedWrites = sceneWrites;
@@ -655,13 +678,25 @@ QString soundMember(const QString &path)
 }
 } // namespace
 
+void GpuLensRenderer::setPickedImage(const QString &texture, const QImage &image)
+{
+    setImagePickerImage(texture, image);
+}
+
+void GpuLensRenderer::imagePicked(const QString &texture)
+{
+    const std::lock_guard<std::mutex> lock(soundMutex);
+    pickedPhotos.append(texture);
+}
+
 void GpuLensRenderer::drainAudio()
 {
     if (!host)
         return;
     const QList<LensAudioAction> actions = host->takeAudio();
     const QList<LensHint> hintActions = host->takeHints();
-    if (actions.isEmpty() && hintActions.isEmpty())
+    const QList<LensPhotoRequest> photoActions = host->takePhotos();
+    if (actions.isEmpty() && hintActions.isEmpty() && photoActions.isEmpty())
         return;
     QList<LensSound> fresh;
     for (const LensAudioAction &action : actions) {
@@ -679,6 +714,7 @@ void GpuLensRenderer::drainAudio()
     const std::lock_guard<std::mutex> lock(soundMutex);
     sounds.append(fresh);
     hints.append(hintActions);
+    photos.append(photoActions);
 }
 
 QList<LensSound> GpuLensRenderer::takeSounds()
@@ -694,6 +730,14 @@ QList<LensHint> GpuLensRenderer::takeHints()
     QList<LensHint> out;
     const std::lock_guard<std::mutex> lock(soundMutex);
     out.swap(hints);
+    return out;
+}
+
+QList<LensPhotoRequest> GpuLensRenderer::takePhotos()
+{
+    QList<LensPhotoRequest> out;
+    const std::lock_guard<std::mutex> lock(soundMutex);
+    out.swap(photos);
     return out;
 }
 

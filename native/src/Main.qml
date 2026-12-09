@@ -710,6 +710,7 @@ ApplicationWindow {
                         id: settingsMenu
                         y: parent.height + 6
                         MenuItem { text: qsTr("Import Lens file…"); enabled: !backend.importing; onTriggered: lensDialog.open() }
+                        MenuItem { text: qsTr("Choose photo…"); visible: backend.lensNeedsPhoto; enabled: !backend.importing; onTriggered: photoDialog.open() }
                         MenuItem { text: qsTr("Import from Snapchat link…"); enabled: !backend.importing; onTriggered: linkDialog.open() }
                         MenuItem {
                             text: qsTr("Remove Lens…")
@@ -905,6 +906,17 @@ ApplicationWindow {
                     style: Text.Raised
                     styleColor: "#99000000"
                 }
+            }
+            // A Lens that paints with the user's picture asks for one here.
+            Chip {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                anchors.topMargin: 92
+                visible: backend.lensNeedsPhoto && !backend.lensPhotoPicked
+                text: qsTr("Choose a photo…")
+                selected: true
+                implicitHeight: 36
+                onClicked: photoDialog.open()
             }
         }
 
@@ -1953,6 +1965,13 @@ ApplicationWindow {
     }
 
     FileDialog {
+        id: photoDialog
+        title: qsTr("Choose a photo for this Lens")
+        nameFilters: [qsTr("Images (*.png *.jpg *.jpeg *.webp *.bmp)")]
+        onAccepted: backend.chooseLensPhoto(selectedFile)
+    }
+
+    FileDialog {
         id: lensDialog
         objectName: "lensDialog"
         title: qsTr("Import Snapchat Lens archive")
@@ -2025,6 +2044,10 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+R"; onActivated: window.surprise() }
     Shortcut { sequence: "Ctrl+B"; onActivated: window.browserShown = !window.browserShown }
+    Connections {
+        target: backend
+        function onPhotoRequested() { photoDialog.open() }
+    }
     Connections {
         target: backend
         function onLensesChanged() {
