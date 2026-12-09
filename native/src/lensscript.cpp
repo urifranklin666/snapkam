@@ -1809,17 +1809,48 @@ const char prelude[] = R"JS(
         return handler;
     }
 
-    // Delivers a gesture to every touch or interaction component's handler of that name.
-    // The engine has no hit test against a Lens's meshes, so a gesture goes to all of them,
-    // as the original's event callbacks already do.
-    function triggerInteraction(name, argument) {
+    // Whether a touch at (x, y) is on the object a component belongs to. An object with a
+    // touch or interaction component takes only the touches on it: it must be enabled with
+    // everything above it, and the point must lie in its screen rectangle when it has one
+    // (a touchable mesh without a rectangle is not tested and takes every touch). An object
+    // with no such component hears every touch, as the engine has it.
+    function touchReaches(componentUid, x, y) {
+        var component = D.things[componentUid], object = component && D.things[component.object];
+        if (!object || !object.components) return true;
+        var touchable = false, rectangle = null;
+        object.components.forEach(function (uid) {
+            var info = D.things[uid];
+            if (!info) return;
+            if ((info.type === 'Component.TouchComponent' || info.type === 'Component.InteractionComponent') && info.enabled !== false) touchable = true;
+            if (info.type === 'Component.ScreenTransform' && !rectangle) rectangle = uid;
+        });
+        if (!touchable) return true;
+        for (var at = component.object; at; at = D.things[at].parent)
+            if (!D.things[at] || D.things[at].enabled === false) return false;
+        if (!rectangle) return true;
+        try { return !!thing(rectangle).containsScreenPoint(new vec2(x, y)); } catch (e) { return true; }
+    }
+    // The components a touch began on keep it until it ends, wherever it moves.
+    var touchHolders = null;
+    function touchFilter(phase, x, y) {
+        var asked = {};
+        var reaches = function (uid) { return asked[uid] !== undefined ? asked[uid] : (asked[uid] = touchReaches(uid, x, y)); };
+        if (phase === 'start') { touchHolders = {}; return function (uid) { return (touchHolders[uid] = reaches(uid)); }; }
+        if (phase === 'tap' || !touchHolders) return reaches;
+        var held = touchHolders;
+        return function (uid) { return held[uid] !== undefined ? held[uid] : reaches(uid); };
+    }
+
+    // Delivers a gesture to the handler of that name of each touch or interaction component
+    // it reaches (`reaches` says which; all of them when it is not given).
+    function triggerInteraction(name, argument, reaches) {
         if (!D || !D.things) return;
         Object.keys(D.things).forEach(function (uid) {
             var info = D.things[uid];
             if (info.kind !== 'component' || (info.type !== 'Component.TouchComponent' && info.type !== 'Component.InteractionComponent'))
                 return;
             var handler = state[uid + ':on:' + name];
-            if (handler) handler.trigger(argument);
+            if (handler && (!reaches || reaches(uid))) handler.trigger(argument);
         });
     }
 
@@ -1972,7 +2003,7 @@ const char prelude[] = R"JS(
         type = String(type);
         if (type.indexOf('SceneEvent.') === 0) type = type.slice(11);
         var event = {
-            type: type, run: run, enabled: true, callback: null,
+            type: type, run: run, owner: owner || run.component, enabled: true, callback: null,
             bind: function (callback) { this.callback = callback; },
             addCallback: function (callback) { this.callback = callback; },
             // DelayedCallbackEvent: call back once, `seconds` from now.
@@ -2574,8 +2605,10 @@ const char prelude[] = R"JS(
             var position = function () { return new vec2(x, y); };
             var argument = { getTypeName: function () { return types[phase]; }, getDeltaTime: function () { return delta; },
                              getTapPosition: position, getTouchPosition: position, getTouchId: function () { return 0; } };
-            fire([types[phase]], null, argument);
-            triggerInteraction(handlers[phase], argument);
+            var reaches = touchFilter(['start', 'move', 'end'][phase], x, y);
+            fire([types[phase]], function (event) { return reaches(event.owner); }, argument);
+            triggerInteraction(handlers[phase], argument, reaches);
+            if (phase === 2) touchHolders = null;
             settleMixers();
         }
         return report();
@@ -2595,9 +2628,10 @@ const char prelude[] = R"JS(
         var touch = function (type) {
             var argument = { getTypeName: function () { return type; }, getDeltaTime: function () { return delta; },
                              getTapPosition: position, getTouchPosition: position, getTouchId: function () { return 0; } };
-            fire([type], null, argument);
-            triggerInteraction({ 'TouchStartEvent': 'onTouchStart', 'TouchEndEvent': 'onTouchEnd', 'TapEvent': 'onTap' }[type], argument);
+            fire([type], function (event) { return reaches(event.owner); }, argument);
+            triggerInteraction({ 'TouchStartEvent': 'onTouchStart', 'TouchEndEvent': 'onTouchEnd', 'TapEvent': 'onTap' }[type], argument, reaches);
         };
+        var reaches = touchFilter('tap', x, y);
         touch('TouchStartEvent');
         touch('TouchEndEvent');
         touch('TapEvent');

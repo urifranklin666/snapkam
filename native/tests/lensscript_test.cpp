@@ -287,7 +287,11 @@ static QByteArray sources(const QString &path)
                "script.picture.mainPass.worldSeen = new vec2(w.x, w.y);\n"
                "var p = st.screenPointToParentPoint(new vec2(0.5, 0.25));\n"
                "script.picture.mainPass.parentSeen = new vec2(p.x, p.y);\n"
-               "st.anchors.setCenter(new vec2(0.5, 0.25));\n";
+               "st.anchors.setCenter(new vec2(0.5, 0.25));\n"
+               "var taps = 0, starts = 0, ends = 0;\n"
+               "script.createEvent('TapEvent').bind(function () { script.picture.mainPass.taps = ++taps; });\n"
+               "script.createEvent('TouchStartEvent').bind(function () { script.picture.mainPass.starts = ++starts; });\n"
+               "script.createEvent('TouchEndEvent').bind(function () { script.picture.mainPass.ends = ++ends; });\n";
     if (path == "Files/bad.js")
         return "print('before');\nscript.picture.getTransform().getWorldInverse();\nprint('after');\n";
     if (path == "Files/photo.js")
@@ -1543,6 +1547,7 @@ static void screenTransforms()
     };
     const QJsonObject button = object("o:button", "Button",
                                       {screenTransform("c:button", -0.5, 0.5, -0.5, 0.5, 1, 1, -1, -1),
+                                       item({val("uid", "c:touch"), val("type", "Component.TouchComponent"), val("isenabled", true)}),
                                        scriptComponent("c:st", "s:st", {}, {input("picture", "Component.Image", "c:image")})});
     const QJsonObject panel = object("o:panel", "Panel", {screenTransform("c:panel", -1, 1, -1, 1)}, {button});
     // An orthographic camera of size 20: one world unit of offset is 2/20 of the screen's
@@ -1566,6 +1571,17 @@ static void screenTransforms()
           "a local point becomes the world point the popup script moves to");
     check(parentSeen && near(parentSeen->value.toArray().at(0), 0) && near(parentSeen->value.toArray().at(1), 0.5),
           "a screen point in the parent's rectangle is where the button's anchors go");
+    // The button has a touch component, so its script hears only the touches on its rectangle
+    // (now centred at the screen point 0.75, 0.375), and a touch begun on it to its end.
+    check(host.tap(0.1, 0.9, error) && !find(host.result(), "taps") && !find(host.result(), "starts"),
+          "a tap beside a touchable object does not reach its script");
+    check(host.tap(0.75, 0.375, error) && find(host.result(), "taps") && find(host.result(), "taps")->value.toDouble() == 1,
+          "a tap on it does");
+    check(host.touch(0, 0.1, 0.9, error) && host.touch(2, 0.75, 0.375, error) && find(host.result(), "ends")->value.toDouble() == 1,
+          "a touch begun beside it and ended on it is not its touch");
+    check(host.touch(0, 0.75, 0.375, error) && host.touch(1, 0.1, 0.9, error) && host.touch(2, 0.1, 0.9, error) &&
+              find(host.result(), "starts")->value.toDouble() == 2 && find(host.result(), "ends")->value.toDouble() == 2,
+          "a touch begun on it stays its touch until it ends, wherever it goes");
     LensScriptResult result = host.result();
     const LensSceneWrites edits = scriptSceneWrites(result);
     const auto anchors = edits.fields.value("c:button").value("anchors").toObject().value("children").toArray();
