@@ -2450,6 +2450,15 @@ QImage GpuLensRenderer::render(const QImage &frame, double time, GpuLensReport *
         if (!plan.unseen.isEmpty())
             line(QStringLiteral("unseen: %1 visual(s) on no camera layer").arg(plan.unseen.size()));
     }
+    // Read before the output: only a preview some camera drew into is one.
+    if (!plan.preview.isEmpty() && plan.targets.contains(plan.preview)) {
+        QString previewError;
+        out.preview = runner.endFrame(plan.preview, previewError, true);
+        // SNAPCAM_SAVE_PREVIEW=<png> keeps the last one, for comparing with the original's window.
+        static const QByteArray keep = qgetenv("SNAPCAM_SAVE_PREVIEW");
+        if (!keep.isEmpty() && !out.preview.isNull())
+            out.preview.save(QString::fromLocal8Bit(keep), "PNG");
+    }
     const QImage result = runner.endFrame(plan.output, error, true);
     runner.release();
     out.drawMs = clock.nsecsElapsed() / 1e6;

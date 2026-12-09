@@ -16,6 +16,9 @@ struct LensEngine {
     virtual ~LensEngine() = default;
     // `frame` has the output size. Returns a null image when the frame could not be drawn.
     virtual QImage render(const QImage &frame, double time) = 0;
+    // What the Lens means for the wearer's own screen (its preview output), when that
+    // is a different target from the camera output; empty when they are the same.
+    virtual QImage previewFrame() const { return {}; }
     virtual void resetTracking() = 0;
     // A tap on the picture at (x, y), each from 0 to 1, y from the top.
     virtual void tap(QPointF position) { Q_UNUSED(position); }
@@ -93,6 +96,7 @@ public:
     // When set, loadArchive hands the Lens to this engine and the CPU effects are not used.
     static inline LensEngineFactory engineFactory;
     QImage render(const QImage &source, double time, int look = 0);
+    QImage previewFrame() const { return engine ? engine->previewFrame() : QImage(); }
     QStringList lookNames() const { return names; }
     double colorIntensity = 1;
     double retouchIntensity = 0;

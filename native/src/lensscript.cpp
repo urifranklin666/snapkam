@@ -804,7 +804,7 @@ const char prelude[] = R"JS(
                 m.createEvent = function () {
                     return function (type) {
                         if (!current) throw unsupported('createEvent outside a running script');
-                        return makeEvent(type, current);
+                        return makeEvent(type, current, uid);
                     };
                 };
                 m.removeEvent = function () {
@@ -1955,7 +1955,7 @@ const char prelude[] = R"JS(
         };
         return script;
     }
-    function makeEvent(type, run) {
+    function makeEvent(type, run, owner) {
         // Newer scripts name events with the enum's own value ("SceneEvent.UpdateEvent");
         // the scene's bound events already arrive without the prefix.
         type = String(type);
@@ -1967,7 +1967,9 @@ const char prelude[] = R"JS(
             // DelayedCallbackEvent: call back once, `seconds` from now.
             reset: function (seconds) { this.fireAt = G.getTime() + (+seconds || 0); },
             getDeltaTime: function () { return delta; },
-            getTypeName: function () { return type; }
+            getTypeName: function () { return type; },
+            // The object of the script component the event was made on.
+            getSceneObject: function () { var made = D.things[owner || run.component]; return made && made.object ? thing(made.object) : null; }
         };
         events.push(event);
         return event;
@@ -2120,6 +2122,13 @@ const char prelude[] = R"JS(
     };
     G.Rect = { create: function (left, right, bottom, top) { return new Rect(left, right, bottom, top); } };
     // Lenses report their own usage counters here. Nothing is collected or sent.
+    // The phone app's own buttons around the picture, which a Lens may hide: the desktop has none.
+    G.clientInterfaceSystem = { perform: function () {} };
+    G.ClientInterfaceElement = { All: 0, SnapButton: 1, Carousel: 2, TopButtons: 3 };
+    G.ClientInterfaceAction = { Show: 0, Hide: 1 };
+    // A phone's buzz on a touch: the desktop has none, so the call does nothing.
+    G.hapticFeedbackSystem = { hapticFeedback: function () {} };
+    G.HapticFeedbackType = { TapticEngine: 0, Vibration: 1 };
     G.analyticsSystem = { setEventValue: function () {}, getEventValue: function () { return undefined; } };
     // Touch blocking decides whether the host app or the Lens gets a touch on a phone. Here the Lens always gets taps.
     G.touchSystem = { touchBlocking: false, enableTouchBlockingException: function () {}, composeTouchBlockingExceptionMask: function () { return 0; },

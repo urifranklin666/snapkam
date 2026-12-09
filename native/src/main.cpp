@@ -1222,8 +1222,12 @@ private:
 
     void publishFrame(const QImage &frame)
     {
-        if (preview)
-            preview->setVideoFrame(QVideoFrame(frame));
+        if (preview) {
+            // The window shows the Lens's own preview target when it draws one (the
+            // dock, labels and hints), while the virtual camera keeps the output frame.
+            const QImage shown = renderer ? renderer->previewFrame() : QImage();
+            preview->setVideoFrame(QVideoFrame(shown.isNull() ? frame : shown));
+        }
 #ifdef Q_OS_WIN
         windowsOutput.send(frame);
 #else
@@ -1385,7 +1389,9 @@ public:
         awaitedMask = segmenter.started() ? segmenter.submit(frame) : 0;
         awaitedHair = hairMasker.started() ? hairMasker.submit(frame) : 0;
         const double maskMs = clock.nsecsElapsed() / 1e6;
-        QImage drawn = lens.render(frame, time, nullptr, error);
+        GpuLensReport report;
+        QImage drawn = lens.render(frame, time, &report, error);
+        previewFrameImage = report.preview;
         // SNAPCAM_SHOW_CANDIDE=1 draws the fitted Candide model over each face
         // and its head angles, for checking the fit by eye.
         static const bool showCandide = qEnvironmentVariableIsSet("SNAPCAM_SHOW_CANDIDE");
@@ -1466,6 +1472,7 @@ public:
         return drawn;
     }
     void resetTracking() override { lens.resetTracking(); }
+    QImage previewFrame() const override { return previewFrameImage; }
     void tap(QPointF position) override { lens.tap(position); }
     void touch(QPointF position, int phase) override { lens.touch(position, phase); }
     QList<LensSound> takeSounds() override { return lens.takeSounds(); }
@@ -1477,6 +1484,7 @@ public:
     QString status() const override { return note; }
 
 private:
+    QImage previewFrameImage;
     GpuLensRenderer lens;
     Segmenter segmenter;
     QString segmentPython, segmentTool;

@@ -95,6 +95,9 @@ struct GpuLensReport {
     QList<CandideFit> headFits;
     // Where the frame's time went, in milliseconds.
     double scriptMs = 0, resolveMs = 0, trackMs = 0, maskMs = 0, drawMs = 0;
+    // The Lens's picture for its wearer's own screen, when the scene names one apart from its
+    // output: the same picture with the Lens's controls drawn over it. Null otherwise.
+    QImage preview;
     QList<FacePoints> faces;
 };
 

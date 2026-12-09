@@ -247,6 +247,11 @@ bool buildRenderPlan(const QJsonArray &records, LensRenderPlan &plan, QString &e
 
     QList<bool> seen(walk.visuals.size(), false);
     plan.targets.append(plan.output);
+    if (!implicitScreen) {
+        const QString preview = value(group(records, "previewOutput"), "uid");
+        if (preview != plan.output && assets.providerType(preview) == "Provider.RenderTargetProvider")
+            plan.preview = preview;
+    }
     for (int source : std::as_const(order)) {
         LensCameraStep step = walk.cameras[source];
         step.startsTarget = std::none_of(plan.cameras.cbegin(), plan.cameras.cend(),
@@ -288,7 +293,7 @@ bool buildRenderPlan(const QJsonArray &records, LensRenderPlan &plan, QString &e
     // original at the frame's size and 5.51 at its stored size. A provider made by a script
     // says so itself (useScreenResolution false). The output is always the frame's size.
     for (const QString &uid : std::as_const(plan.targets)) {
-        if (uid == plan.output)
+        if (uid == plan.output || uid == plan.preview) // both are the frame's size
             continue;
         const auto provider = group(walk.assets.byUid.value(uid), "provider");
         const auto stored = field(provider, "resolution").value("value").toArray();

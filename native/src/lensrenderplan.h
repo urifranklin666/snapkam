@@ -59,7 +59,10 @@ struct LensCameraStep {
 };
 
 struct LensRenderPlan {
-    QString output;                // UID of the render target shown on screen
+    QString output;                // UID of the render target that is the Lens's picture (what a recording or the camera feed gets)
+    // UID of the render target the Lens means for the screen of whoever wears it: the picture with
+    // the Lens's own controls over it. Empty when the scene names none, or the output itself.
+    QString preview;
     QStringList targets;           // every render target a step draws into or starts from
     // Render targets with a size of their own, in pixels. The others, and always the output, are the frame's size.
     QHash<QString, QSize> targetSizes;

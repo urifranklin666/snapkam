@@ -25,6 +25,12 @@ fetch() { # where under RUNTIME, sha256, url
 
 fetch face-landmarks/face_landmark.tflite 1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814 \
     https://storage.googleapis.com/mediapipe-assets/face_landmark.tflite
+# Body and hand tracking (Apache-2.0, Google's MediaPipe task bundles): the
+# helpers' pose landmark model and hand landmark model.
+fetch pose-landmarks/pose_landmarker_full.task 5134a3aad27a58b93da0088d431f366da362b44e3ccfbe3462b3827a839011b1 \
+    https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task
+fetch pose-landmarks/hand_landmarker.task fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1 \
+    https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
 fetch face-landmarks/face_detection_full_range.tflite 3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b \
     https://storage.googleapis.com/mediapipe-assets/face_detection_full_range.tflite
 # The face landmarker bundle: its 478-point landmark model and its blendshape model, which

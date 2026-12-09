@@ -2025,7 +2025,8 @@ void collectImages(const QByteArray &zip, const Assets &assets, const QJsonArray
                 // The object's own turn about the view axis turns the sprite about its middle
                 // (Lens 49171090876: two strips of fire stood upright at the sides this way).
                 const auto turn = field(object, "rotation").value("value").toArray();
-                if (turn.size() == 4 && (std::abs(turn.at(0).toDouble()) > 1e-4 || std::abs(turn.at(1).toDouble()) > 1e-4))
+                // A tilt of under a degree is an editor's rounding (Lens 36120220926's blur sprite: a tenth of one).
+                if (turn.size() == 4 && (std::abs(turn.at(0).toDouble()) > 0.008 || std::abs(turn.at(1).toDouble()) > 0.008))
                     effect.problem = QStringLiteral("A sprite turned out of the screen's plane is not supported.");
                 else if (turn.size() == 4)
                     effect.rotation = 2 * std::atan2(turn.at(2).toDouble(), turn.at(3).toDouble());
