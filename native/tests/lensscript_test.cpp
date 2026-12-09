@@ -1436,13 +1436,13 @@ static void screenTransforms()
     const auto *worldSeen = find(host.result(), "worldSeen");
     const auto *parentSeen = find(host.result(), "parentSeen");
     const auto near = [](const QJsonValue &value, double want) { return std::abs(value.toDouble(99) - want) < 1e-6; };
-    check(screenSeen && near(screenSeen->value.toArray().at(0), 0.55625) && near(screenSeen->value.toArray().at(1), -0.1),
-          "a local point on the rectangle's right edge is where its offsets put it");
-    check(localSeen && near(localSeen->value.toArray().at(0), 0.8875) && near(localSeen->value.toArray().at(1), 0.7),
-          "a screen point comes back as the same local point");
+    check(screenSeen && near(screenSeen->value.toArray().at(0), 0.778125) && near(screenSeen->value.toArray().at(1), 0.55),
+          "a local point on the rectangle's right edge is where its offsets put it, as a screen point from the top left");
+    check(localSeen && near(localSeen->value.toArray().at(0), -0.1125) && near(localSeen->value.toArray().at(1), 1.2),
+          "a screen point, 0..1 from the top left, becomes a local point");
     check(worldSeen && near(worldSeen->value.toArray().at(0), 0.05625) && near(worldSeen->value.toArray().at(1), 0.4),
           "a local point becomes the world point the popup script moves to");
-    check(parentSeen && near(parentSeen->value.toArray().at(0), 0.5) && near(parentSeen->value.toArray().at(1), 0.25),
+    check(parentSeen && near(parentSeen->value.toArray().at(0), 0) && near(parentSeen->value.toArray().at(1), 0.5),
           "a screen point in the parent's rectangle is where the button's anchors go");
     LensScriptResult result = host.result();
     const LensSceneWrites edits = scriptSceneWrites(result);

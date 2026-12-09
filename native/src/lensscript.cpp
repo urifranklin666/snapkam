@@ -950,13 +950,17 @@ const char prelude[] = R"JS(
                     }
                     return at;
                 };
-                m.localPointToScreenPoint = function () { return function (point) { return localToScreen(point); }; };
+                // A screen point runs 0..1 from the top left corner, as a touch position does; the
+                // rectangles above run -1..1 from the centre with y up.
+                var toScreen = function (at) { return new vec2((at.x + 1) / 2, (1 - at.y) / 2); };
+                var fromScreen = function (point) { return new vec2(point.x * 2 - 1, 1 - point.y * 2); };
+                m.localPointToScreenPoint = function () { return function (point) { return toScreen(localToScreen(point)); }; };
                 m.localPointToWorldPoint = function () { return function (point) { var at = localToScreen(point); return new vec3(at.x, at.y, 0); }; };
-                m.screenPointToParentPoint = function () { return function (point) { return screenToParent(point); }; };
+                m.screenPointToParentPoint = function () { return function (point) { return screenToParent(fromScreen(point)); }; };
                 m.worldPointToParentPoint = function () { return function (point) { return screenToParent(new vec2(point.x, point.y)); }; };
                 m.screenPointToLocalPoint = function () {
                     return function (point) {
-                        var above = transformsAbove().reverse(), at = point;
+                        var above = transformsAbove().reverse(), at = fromScreen(point);
                         for (var i = 0; i < above.length; ++i) {
                             var r = rectOfComponent(above[i]);
                             at = new vec2(r.hw ? (at.x - r.cx) / r.hw : 0, r.hh ? (at.y - r.cy) / r.hh : 0);
@@ -1085,6 +1089,8 @@ const char prelude[] = R"JS(
                 m.resume = onLayer(function (state) { state.goOn(); }, 'ignore');
                 m.setWeight = onLayer(function (state, weight) { state.weight = +weight; state.touched = true; }, 'ignore');
                 m.getWeight = onLayer(function (state) { return state.weight; }, 'weight');
+                // Where a layer's clip stands, in seconds from the clip's start.
+                m.getLayerTime = onLayer(function (state) { return state.place(); }, 'weight');
                 m.autoplay = function () { return !!info.autoplay; };
             }
             if (info.type === 'Component.LightSource') {
@@ -2029,6 +2035,8 @@ const char prelude[] = R"JS(
         this.bottom = centre.y - size.y / 2; this.top = centre.y + size.y / 2;
     };
     G.Rect = { create: function (left, right, bottom, top) { return new Rect(left, right, bottom, top); } };
+    // Lenses report their own usage counters here. Nothing is collected or sent.
+    G.analyticsSystem = { setEventValue: function () {}, getEventValue: function () { return undefined; } };
     // Touch blocking decides whether the host app or the Lens gets a touch on a phone. Here the Lens always gets taps.
     G.touchSystem = { touchBlocking: false, enableTouchBlockingException: function () {}, composeTouchBlockingExceptionMask: function () { return 0; },
                       touchBlockingExceptionMask: 0 };
